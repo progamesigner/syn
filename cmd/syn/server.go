@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,9 +25,10 @@ type broker struct {
 	clientKey string
 	approval  huginn
 	issuer    backend
+	pending   atomic.Bool // one outstanding operator card per process
 }
 
-func (b broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != "POST" || r.URL.Path != "/v1/credentials" {
 		http.NotFound(w, r)
@@ -36,11 +38,15 @@ func (b broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", 401)
 		return
 	}
-	var req struct{ Role string }
+	var req struct{ Role, Code string }
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || (req.Role != "operator" && req.Role != "user") {
 		http.Error(w, "expected user or operator", 400)
+		return
+	}
+	if req.Role == "operator" && !confirmationCode.MatchString(req.Code) {
+		http.Error(w, "operator requires a confirmation code", 400)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 140*time.Second)
@@ -49,7 +55,16 @@ func (b broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ttl := time.Hour
 	if req.Role == "operator" {
 		ttl = 30 * time.Minute
-		err := b.approval.authorize(ctx, id)
+		if !b.pending.CompareAndSwap(false, true) {
+			http.Error(w, "operator approval already pending", 429)
+			return
+		}
+		held, err := b.approval.authorize(ctx, id, req.Code)
+		if wait := time.Until(held); wait > 0 {
+			time.AfterFunc(wait, func() { b.pending.Store(false) })
+		} else {
+			b.pending.Store(false)
+		}
 		if err != nil {
 			log.Printf("request=%s role=operator result=denied", id)
 			if errors.Is(err, errDenied) {

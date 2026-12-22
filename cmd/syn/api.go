@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+type statusError int
+
+func (s statusError) Error() string { return fmt.Sprintf("HTTP %d", int(s)) }
+
 type api struct {
 	url, keyFile string
 	client       *http.Client
@@ -86,7 +90,7 @@ func (a api) call(ctx context.Context, method, path, id string, body, out any) e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return statusError(resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {

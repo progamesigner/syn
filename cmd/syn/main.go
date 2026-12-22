@@ -27,7 +27,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return execCredential(context.Background(), client, args[1], os.Stdout)
+		return execCredential(context.Background(), client, args[1], os.Stdout, os.Stderr)
 	}
 	if len(args) != 1 || args[0] != "serve" {
 		return errors.New("usage: syn serve | syn credential user | syn credential operator")
@@ -59,7 +59,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	handler := broker{clientKey: key, issuer: kubernetes{k, ns}, approval: huginn{
+	handler := &broker{clientKey: key, issuer: kubernetes{k, ns}, approval: huginn{
 		api: h, account: env("HUGINN_ACCOUNT"), channel: env("HUGINN_CHANNEL"), chat: env("HUGINN_CHAT"), namespace: ns, cluster: env("SYN_CLUSTER"),
 	}}
 	server := http.Server{Addr: ":8443", Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: time.Minute,

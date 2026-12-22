@@ -21,7 +21,11 @@ The tests run against local HTTPS fixtures. With kubectl on PATH the suite also 
 | user | 60 minutes | Automatic for an authenticated workstation |
 | operator | 30 minutes | The designated Huginn account must press Approve within two minutes |
 
-Each request targets one cluster and one namespace configured on the server. Syn sends the role, cluster, namespace, lifetime and request ID to Huginn. It checks the interaction ID, prompt, recipient, expiry, delivery and answer before calling the Kubernetes TokenRequest API. A failed or expired approval never falls back to another role.
+Each request targets one cluster and one namespace configured on the server. Syn sends the role, cluster, namespace, lifetime, request ID and confirmation code to Huginn. It checks the interaction ID, prompt, recipient, expiry, delivery and answer before calling the Kubernetes TokenRequest API. A failed or expired approval never falls back to another role.
+
+For each operator request the plugin prints a random confirmation code to stderr. Press Approve only on the card that shows the same code.
+
+A server allows one pending operator approval and rejects other operator requests with HTTP 429 until it ends. If an approval ends without an answer, Syn cancels the card. If Syn cannot confirm that the card is closed, it keeps rejecting operator requests for two minutes. The limit is per server process, so run a single replica.
 
 Approval covers one issuance. Anyone holding the resulting bearer token can use its permissions until expiry. Syn keeps no disk cache. A separate kubectl process may need another approval even if the previous token has time left.
 

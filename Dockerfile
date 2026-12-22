@@ -6,6 +6,6 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/syn ./cmd/syn
 
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /out/syn /syn
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/syn"]
 CMD ["serve"]

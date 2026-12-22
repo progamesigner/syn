@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,8 +38,8 @@ func TestKubectl(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/credentials":
-					var req struct{ Role string }
-					if r.Header.Get("Authorization") != "Bearer synthetic-key" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Role != role {
+					var req struct{ Role, Code string }
+					if r.Header.Get("Authorization") != "Bearer synthetic-key" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Role != role || (role == "operator") != (req.Code != "") {
 						http.Error(w, "wrong request", 400)
 						return
 					}
@@ -76,9 +78,14 @@ users:
 `, server.URL, ca, bin, role))
 			cmd := exec.CommandContext(t.Context(), kubectl, "--kubeconfig", file, "get", "--raw", "/probe")
 			cmd.Env = []string{"HOME=" + dir, "PATH=" + os.Getenv("PATH"), "SYN_CLIENT_KEY_FILE=" + key, "SYN_URL=" + server.URL, "SYN_CA_FILE=" + ca}
-			out, err := cmd.CombinedOutput()
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
 			if err != nil || string(out) != "ok" {
-				t.Fatalf("kubectl: %v %s", err, out)
+				t.Fatalf("kubectl: %v %s %s", err, out, stderr.String())
+			}
+			if (role == "operator") != strings.Contains(stderr.String(), "confirmation code") {
+				t.Errorf("stderr: %q", stderr.String())
 			}
 		})
 	}

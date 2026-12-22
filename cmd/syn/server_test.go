@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -79,6 +81,12 @@ func TestCredentialFlow(t *testing.T) {
 					}
 					prompt.Store(body["prompt"])
 					w.WriteHeader(201)
+				} else if r.Method == "PUT" {
+					if scenario != "changed-id" || r.URL.Path != "/v1/interactions/"+id+"/cancellation" {
+						t.Error("unexpected cancellation")
+					}
+					fmt.Fprint(w, "{}")
+					return
 				} else {
 					if r.URL.RequestURI() != "/v1/interactions/"+id+"?wait=25" {
 						t.Error("unexpected poll")
@@ -114,9 +122,9 @@ func TestCredentialFlow(t *testing.T) {
 				}
 				json.NewEncoder(w).Encode(row)
 			}))
-			client := testAPI(t, broker{"test-key", huginn{h, "owner", "telegram", "chat", "default", "dev"}, kubernetes{k, "default"}})
+			client := testAPI(t, &broker{clientKey: "test-key", approval: huginn{api: h, account: "owner", channel: "telegram", chat: "chat", namespace: "default", cluster: "dev"}, issuer: kubernetes{k, "default"}})
 			var out bytes.Buffer
-			err := execCredential(t.Context(), client, role, &out)
+			err := execCredential(t.Context(), client, role, &out, io.Discard)
 			ok := scenario == "user" || scenario == "approve"
 			if (err == nil) != ok {
 				t.Fatalf("unexpected result: %v", err)
@@ -159,7 +167,7 @@ func TestRejectInvalidRequests(t *testing.T) {
 		req := httptest.NewRequest("POST", "/v1/credentials", strings.NewReader(tc.body))
 		req.Header.Set("Authorization", "Bearer "+tc.key)
 		w := httptest.NewRecorder()
-		broker{clientKey: "test"}.ServeHTTP(w, req)
+		(&broker{clientKey: "test"}).ServeHTTP(w, req)
 		if w.Code != tc.code || w.Header().Get("Cache-Control") != "no-store" {
 			t.Errorf("unexpected status %d", w.Code)
 		}
