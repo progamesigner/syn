@@ -17,6 +17,7 @@ import (
 
 const (
 	cardLifetime  = 120 * time.Second
+	cardCooldown  = 10 * time.Second
 	cancelTimeout = 5 * time.Second
 )
 
@@ -41,6 +42,7 @@ type huginn struct {
 	api
 	account, channel, chat, namespace, cluster string
 	lifetime                                   time.Duration // zero means cardLifetime
+	cooldown                                   time.Duration // zero means cardCooldown
 }
 
 type interaction struct {
@@ -55,7 +57,7 @@ type interaction struct {
 	}
 }
 
-// authorize also returns how long a card that may still be live blocks the next one.
+// authorize also returns when the next card may be created.
 func (h huginn) authorize(parent context.Context, id, code string) (held time.Time, err error) {
 	lifetime := cmp.Or(h.lifetime, cardLifetime)
 	ctx, cancel := context.WithTimeout(parent, lifetime)
@@ -67,17 +69,27 @@ func (h huginn) authorize(parent context.Context, id, code string) (held time.Ti
 		"choices": []map[string]string{{"label": "Approve", "value": "approve"}, {"label": "Deny", "value": "deny"}},
 	}
 	var result interaction
+	if ctx.Err() != nil {
+		return time.Time{}, errDenied
+	}
 	// A disconnect must not abort the create call, or the card's ID is lost.
 	deadline, _ := ctx.Deadline()
 	createCtx, cancelCreate := context.WithDeadline(context.WithoutCancel(parent), deadline)
 	defer cancelCreate()
 	err = h.call(createCtx, http.MethodPost, "/v1/interactions", id, body, &result)
-	expiry := time.Now().Add(lifetime)
-	if err != nil {
-		var status statusError
-		if errors.As(err, &status) && status >= 400 && status < 500 && status != 408 && status != 409 {
-			return time.Time{}, err
+	created := time.Now()
+	var status statusError
+	if errors.As(err, &status) && status >= 400 && status < 500 && status != 408 && status != 409 {
+		return time.Time{}, err
+	}
+	expiry, quiet := created.Add(lifetime), created.Add(cmp.Or(h.cooldown, cardCooldown))
+	// A card exists or may exist, so however this ends the next one waits for the cooldown.
+	defer func() {
+		if held.Before(quiet) {
+			held = quiet
 		}
+	}()
+	if err != nil {
 		return expiry, err
 	}
 	initial := result

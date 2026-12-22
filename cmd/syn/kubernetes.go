@@ -36,7 +36,7 @@ func execCredential(ctx context.Context, a api, role string, out, notice io.Writ
 	if err := a.call(ctx, http.MethodPost, "/v1/credentials", "", body, &c); err != nil {
 		var status statusError
 		if errors.As(err, &status) && status == http.StatusTooManyRequests {
-			return errors.New("another operator approval is already pending; answer it or wait up to 2 minutes, then retry")
+			return errors.New("operator request refused, so the confirmation code above is void. Deny any pending card you did not start; never approve it. Retry later")
 		}
 		return err
 	}

@@ -25,7 +25,7 @@ Each request targets one cluster and one namespace configured on the server. Syn
 
 For each operator request the plugin prints a random confirmation code to stderr. Press Approve only on the card that shows the same code.
 
-A server allows one pending operator approval and rejects other operator requests with HTTP 429 until it ends. If an approval ends without an answer, Syn cancels the card. If Syn cannot confirm that the card is closed, it keeps rejecting operator requests for two minutes. The limit is per server process, so run a single replica.
+A server allows one pending operator approval and rejects other operator requests with HTTP 429 until it ends. It also rejects them for at least 10 seconds after it creates a card, even if that approval has already ended. If an approval ends without an answer, Syn cancels the card. If Syn cannot confirm that the card is closed, it keeps rejecting operator requests for two minutes. The limit is per server process, so run a single replica.
 
 Approval covers one issuance. Anyone holding the resulting bearer token can use its permissions until expiry. Syn keeps no disk cache. A separate kubectl process may need another approval even if the previous token has time left.
 

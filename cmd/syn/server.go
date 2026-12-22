@@ -25,7 +25,7 @@ type broker struct {
 	clientKey string
 	approval  huginn
 	issuer    backend
-	pending   atomic.Bool // one outstanding operator card per process
+	pending   atomic.Bool // set while this process refuses new operator cards
 }
 
 func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +56,7 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if req.Role == "operator" {
 		ttl = 30 * time.Minute
 		if !b.pending.CompareAndSwap(false, true) {
-			http.Error(w, "operator approval already pending", 429)
+			http.Error(w, "operator requests are temporarily refused", 429)
 			return
 		}
 		held, err := b.approval.authorize(ctx, id, req.Code)
