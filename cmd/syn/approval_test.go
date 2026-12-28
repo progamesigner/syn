@@ -302,6 +302,21 @@ func TestDisconnectDuringSend(t *testing.T) {
 	})
 }
 
+func TestDisconnectAfterApproval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		f.hang["editMessageText"] = true
+		stop, done := start(t, b)
+		f.approve(0)
+		synctest.Wait()
+		stop()
+		<-done
+		if issued.Load() != 0 {
+			t.Fatal("issued after the client disconnected while closing the approved card")
+		}
+	})
+}
+
 func TestNoCardForGoneClient(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b, f, issued := testBroker(t)

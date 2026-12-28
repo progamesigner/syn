@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -101,8 +104,9 @@ func TestDeadTelegramConnectionIsReplaced(t *testing.T) {
 			t.Fatal(err)
 		}
 		(*conns)[0].lost.Store(true)
-		if call() == nil {
-			t.Fatal("the lost connection answered")
+		began := time.Now()
+		if err := call(); err == nil || time.Since(began) > 8*time.Second {
+			t.Fatalf("a dead Telegram connection ended after %v: %v", time.Since(began), err)
 		}
 		if err := call(); err != nil || len(*conns) != 2 {
 			t.Fatalf("still failing with %d connections: %v", len(*conns), err)
@@ -112,6 +116,59 @@ func TestDeadTelegramConnectionIsReplaced(t *testing.T) {
 			t.Fatalf("a healthy connection was dropped: %d connections, %v", len(*conns), err)
 		}
 	})
+}
+
+func TestCredentialSurvivesStalls(t *testing.T) {
+	for _, hop := range []string{"workstation", "kubernetes"} {
+		t.Run(hop, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k, err := newAPI("https://kubernetes.test", keyFile(t, "test-key"), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var requests int
+				kc := overPipes(t, k.client, func(w http.ResponseWriter, r *http.Request) {
+					requests++
+					if r.URL.Path != "/api/v1/namespaces/accounts/serviceaccounts/operator/token" {
+						t.Error("wrong TokenRequest target")
+					}
+					time.Sleep(40 * time.Second)
+					json.NewEncoder(w).Encode(map[string]any{"status": credential{"short-lived", time.Now().Add(30 * time.Minute)}})
+				})
+				b := configured(t, k, nil)
+				f := newFakeTelegram(t)
+				b.approval.notifier, b.approval.verifier = f.channel(), f.channel()
+				a, err := newAPI("https://syn.test", keyFile(t, "test-key"), "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				wc := overPipes(t, a.client, b.ServeHTTP)
+				var out bytes.Buffer
+				done := make(chan error, 1)
+				go func() { done <- execCredential(t.Context(), a, "operator", &out, io.Discard) }()
+				synctest.Wait()
+				stalled := wc
+				if hop == "kubernetes" {
+					f.approve(0)
+					synctest.Wait()
+					stalled = kc
+				}
+				time.Sleep(10 * time.Second)
+				(*stalled)[0].stalled.Store(true)
+				time.Sleep(12 * time.Second)
+				(*stalled)[0].stalled.Store(false)
+				if hop == "workstation" {
+					f.approve(0)
+				}
+				if err := <-done; err != nil || requests != 1 || f.sent() != 1 || len(*wc) != 1 || len(*kc) != 1 {
+					t.Fatalf("credential: %v, requests %d, cards %d, connections %d/%d", err, requests, f.sent(), len(*wc), len(*kc))
+				}
+				if !bytes.Contains(out.Bytes(), []byte(`"token":"short-lived"`)) {
+					t.Fatal("no credential returned")
+				}
+			})
+		})
+	}
 }
 
 func TestStalledNetworkKeepsTheWait(t *testing.T) {

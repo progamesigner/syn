@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -58,10 +59,22 @@ func connectionError(err error) error {
 	if errors.As(err, &u) {
 		err = u.Err
 	}
-	// Certificates are checked before the token is sent, so this error cannot repeat it.
+	// Certificate names and error details can contain arbitrary text.
 	var c *tls.CertificateVerificationError
 	if errors.As(err, &c) {
-		return c
+		var unknown x509.UnknownAuthorityError
+		var hostname x509.HostnameError
+		var invalid x509.CertificateInvalidError
+		switch {
+		case errors.As(c.Err, &unknown):
+			return errors.New("TLS certificate signed by unknown authority")
+		case errors.As(c.Err, &hostname):
+			return errors.New("TLS certificate hostname mismatch")
+		case errors.As(c.Err, &invalid) && invalid.Reason == x509.Expired:
+			return errors.New("TLS certificate has expired or is not yet valid")
+		default:
+			return errors.New("TLS certificate verification failed")
+		}
 	}
 	var n net.Error
 	if errors.As(err, &n) {

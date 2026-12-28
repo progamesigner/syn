@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -443,7 +445,7 @@ func TestCertificateErrorsAreLogged(t *testing.T) {
 	roots := s.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	for want, config := range map[string]*tls.Config{
 		"signed by unknown authority": {RootCAs: x509.NewCertPool()},
-		"not wrong.test":              {RootCAs: roots, ServerName: "wrong.test"},
+		"hostname mismatch":           {RootCAs: roots, ServerName: "wrong.test"},
 		"has expired":                 {RootCAs: roots, Time: func() time.Time { return time.Now().AddDate(200, 0, 0) }},
 	} {
 		t.Run(want, func(t *testing.T) {
@@ -464,5 +466,22 @@ func TestCertificateErrorsAreLogged(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCertificateDetailsStayOutOfErrors(t *testing.T) {
+	const detail = "https://invalid.test/bot" + testToken + "/sendMessage"
+	cert := &x509.Certificate{Subject: pkix.Name{CommonName: detail}, DNSNames: []string{detail}}
+	for _, cause := range []error{
+		x509.UnknownAuthorityError{Cert: cert},
+		x509.HostnameError{Certificate: cert, Host: "api.telegram.org"},
+		x509.CertificateInvalidError{Cert: cert, Reason: x509.Expired, Detail: detail},
+	} {
+		err := connectionError(&url.Error{Op: "Post", URL: detail, Err: &tls.CertificateVerificationError{Err: cause}})
+		for e := err; e != nil; e = errors.Unwrap(e) {
+			if s := fmt.Sprintf("%v %+v %#v", e, e, e); strings.Contains(s, "https://") || strings.Contains(s, testToken) {
+				t.Errorf("certificate details in error %T: %s", cause, s)
+			}
+		}
 	}
 }
