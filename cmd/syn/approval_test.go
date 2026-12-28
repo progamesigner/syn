@@ -4,107 +4,37 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-const testAccount = "12345678-1234-1234-1234-123456789013"
+type fakeBackend struct{ issued atomic.Int32 }
 
-type fakeHuginn struct {
-	sync.Mutex
-	answer            string // empty keeps cards pending
-	createCode        int
-	cancelCode        int
-	createGate        chan struct{}
-	prompts, canceled []string
-	expiry            time.Time
+func (f *fakeBackend) issue(_ context.Context, role string, ttl time.Duration) (credential, error) {
+	if role == "operator" {
+		f.issued.Add(1)
+	}
+	return credential{"short-lived", time.Now().Add(ttl)}, nil
 }
 
-func (f *fakeHuginn) set(change func()) { f.Lock(); defer f.Unlock(); change() }
-
-func (f *fakeHuginn) posts() (n int) { f.set(func() { n = len(f.prompts) }); return }
-
-func (f *fakeHuginn) cancels() (n int) { f.set(func() { n = len(f.canceled) }); return }
-
-func (f *fakeHuginn) row(n int) map[string]any {
-	row := map[string]any{"id": fmt.Sprintf("12345678-1234-1234-1234-%012d", n), "account_id": testAccount, "kind": "options",
-		"prompt": f.prompts[n], "expires_at": f.expiry, "status": "pending", "delivery_status": "sent"}
-	if f.answer != "" {
-		index := 0
-		if f.answer == "deny" {
-			index = 1
-		}
-		row["status"], row["resolved_by_account_id"] = "resolved", testAccount
-		row["response"] = map[string]any{"index": index, "via": "button", "value": f.answer}
-	}
-	return row
-}
-
-func (f *fakeHuginn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var body struct{ Prompt string }
-	if r.Method == "POST" {
-		_ = json.NewDecoder(r.Body).Decode(&body)
-	}
-	f.Lock()
-	var n int
-	switch r.Method {
-	case "POST":
-		n = len(f.prompts)
-		f.prompts = append(f.prompts, body.Prompt)
-		gate, code := f.createGate, f.createCode
-		f.Unlock()
-		if gate != nil {
-			<-gate
-		}
-		f.Lock()
-		defer f.Unlock()
-		if code != 0 {
-			w.WriteHeader(code)
-			return
-		}
-		w.WriteHeader(201)
-	case "PUT":
-		defer f.Unlock()
-		id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/interactions/"), "/cancellation")
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		f.canceled = append(f.canceled, id)
-		if f.cancelCode != 0 {
-			w.WriteHeader(f.cancelCode)
-			return
-		}
-		fmt.Fprint(w, `{}`)
-		return
-	default:
-		defer f.Unlock()
-		fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/v1/interactions/12345678-1234-1234-1234-"), "%d", &n)
-	}
-	_ = json.NewEncoder(w).Encode(f.row(n))
-}
-
-func testBroker(t *testing.T, lifetime time.Duration) (*broker, *fakeHuginn, *atomic.Int32) {
+func testBroker(t *testing.T) (*broker, *fakeTelegram, *atomic.Int32) {
 	t.Helper()
-	f := &fakeHuginn{expiry: time.Now().Add(time.Minute)}
-	issued := new(atomic.Int32)
-	k := testAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ttl := time.Hour
-		if strings.Contains(r.URL.Path, "/operator/") {
-			issued.Add(1)
-			ttl = 30 * time.Minute
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": credential{"short-lived", time.Now().Add(ttl)}})
-	}))
-	h := huginn{api: testAPI(t, f), account: "owner", channel: "telegram", chat: "chat", namespace: "default", cluster: "dev", lifetime: lifetime, cooldown: time.Nanosecond}
-	return &broker{clientKey: "test-key", approval: h, issuer: kubernetes{k, "default"}}, f, issued
+	f, k := newFakeTelegram(t), new(fakeBackend)
+	return brokerFor(f, k), f, &k.issued
+}
+
+func brokerFor(f *fakeTelegram, k *fakeBackend) *broker {
+	ch := f.channel()
+	return &broker{clientKey: "test-key", issuer: k, approval: &approvals{notifier: ch, verifier: ch, cluster: "dev", namespace: "workloads"}}
 }
 
 const operatorBody = `{"role":"operator","code":"ABC-234"}`
@@ -117,296 +47,378 @@ func send(ctx context.Context, b *broker, body string) int {
 	return w.Code
 }
 
-func eventually(t *testing.T, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("condition never met")
-		}
-	}
-}
-
-// pendingRequest starts an operator request and waits until its card exists.
-func pendingRequest(t *testing.T, b *broker, f *fakeHuginn) (context.CancelFunc, <-chan int) {
+// start sends an operator request and returns once it waits for something.
+func start(t *testing.T, b *broker) (context.CancelFunc, <-chan int) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	before, done := f.posts(), make(chan int, 1)
+	done := make(chan int, 1)
 	go func() { done <- send(ctx, b, operatorBody) }()
-	eventually(t, func() bool { return f.posts() > before })
+	synctest.Wait()
 	return cancel, done
 }
 
-func TestConfirmationCode(t *testing.T) {
-	b, f, _ := testBroker(t, 0)
-	f.answer = "approve"
-	client := testAPI(t, b)
-	seen := map[string]bool{}
-	for i := range 2 {
-		var out, errOut bytes.Buffer
-		if err := execCredential(t.Context(), client, "operator", &out, &errOut); err != nil {
-			t.Fatal(err)
-		}
-		code := regexp.MustCompile(`[A-Z2-7]{3}-[A-Z2-7]{3}`).FindString(errOut.String())
-		if code == "" || seen[code] || !strings.Contains(f.prompts[i], code) || strings.Contains(out.String(), code) {
-			t.Fatalf("code %q stderr %q prompt %q", code, errOut.String(), f.prompts[i])
-		}
-		seen[code] = true
-		var doc struct{ Kind string }
-		if json.Unmarshal(out.Bytes(), &doc) != nil || doc.Kind != "ExecCredential" {
-			t.Fatalf("stdout %q", out.String())
-		}
-	}
-	var out, errOut bytes.Buffer
-	if err := execCredential(t.Context(), client, "user", &out, &errOut); err != nil || errOut.Len() != 0 {
-		t.Fatalf("user: %v %q", err, errOut.String())
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	out := new(bytes.Buffer)
+	log.SetOutput(out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return out
+}
+
+func TestAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		press   func(*fakeTelegram, int)
+		code    int
+		issued  int32
+		outcome string
+	}{
+		{"approve", (*fakeTelegram).approve, 200, 1, "Approved"},
+		{"deny", (*fakeTelegram).deny, 403, 0, "Denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b, f, issued := testBroker(t)
+				_, done := start(t, b)
+				if issued.Load() != 0 {
+					t.Fatal("issued before the answer")
+				}
+				text := f.card(0).text
+				for _, want := range []string{"ABC-234", "Kubernetes dev", "namespace workloads", "30 minutes"} {
+					if !strings.Contains(text, want) {
+						t.Errorf("card lacks %q: %s", want, text)
+					}
+				}
+				tc.press(f, 0)
+				if got := <-done; got != tc.code || issued.Load() != tc.issued {
+					t.Fatalf("status %d issued %d", got, issued.Load())
+				}
+				if e := f.edited(); len(e) != 1 || e[0] != text+"\n\n"+tc.outcome || len(f.acks) != 1 {
+					t.Fatalf("edits %q acks %d", e, len(f.acks))
+				}
+			})
+		})
 	}
 }
 
+func TestTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		began := time.Now()
+		if got := send(t.Context(), b, operatorBody); got != 403 || time.Since(began) != cardLifetime {
+			t.Fatalf("status %d after %v", got, time.Since(began))
+		}
+		if e := f.edited(); len(e) != 1 || !strings.HasSuffix(e[0], "Expired") {
+			t.Fatalf("edits %q", e)
+		}
+		f.approve(0)
+		_, done := start(t, b)
+		if len(done) != 0 || issued.Load() != 0 {
+			t.Fatal("late press counted")
+		}
+		f.approve(1)
+		if got := <-done; got != 200 || issued.Load() != 1 {
+			t.Fatalf("status %d issued %d", got, issued.Load())
+		}
+	})
+}
+
+func TestRepeatedAnswers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		_, done := start(t, b)
+		f.approve(0)
+		f.approve(0)
+		f.deny(0)
+		if got := <-done; got != 200 || issued.Load() != 1 {
+			t.Fatalf("status %d issued %d", got, issued.Load())
+		}
+		f.approve(0)
+		time.Sleep(cardCooldown)
+		_, done = start(t, b)
+		if len(done) != 0 || issued.Load() != 1 {
+			t.Fatal("a used card answered the next request")
+		}
+		f.deny(1)
+		f.approve(1)
+		if got := <-done; got != 403 || issued.Load() != 1 {
+			t.Fatalf("status %d issued %d", got, issued.Load())
+		}
+	})
+}
+
+func TestOldButtonAfterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, k := newFakeTelegram(t), new(fakeBackend)
+		f.status["editMessageText"] = 500 // the old card keeps its buttons
+		stop, done := start(t, brokerFor(f, k))
+		stop()
+		<-done
+		f.approve(0)
+		b := brokerFor(f, k)
+		_, done = start(t, b)
+		f.approve(0)
+		synctest.Wait()
+		if len(done) != 0 || k.issued.Load() != 0 {
+			t.Fatal("a card from before the restart counted")
+		}
+		f.approve(1)
+		if got := <-done; got != 200 || k.issued.Load() != 1 {
+			t.Fatalf("status %d issued %d", got, k.issued.Load())
+		}
+	})
+}
+
+func TestSendFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set  func(*fakeTelegram)
+		took time.Duration
+	}{
+		"refused": {func(f *fakeTelegram) { f.status["sendMessage"] = 400 }, 0},
+		"error":   {func(f *fakeTelegram) { f.status["sendMessage"] = 500 }, 0},
+		"stalled": {func(f *fakeTelegram) { f.hang["sendMessage"] = true }, sendTimeout},
+		"no ID":   {func(f *fakeTelegram) { f.reply = func(int64, int64) any { return map[string]any{} } }, 0},
+		"other chat": {func(f *fakeTelegram) {
+			f.reply = func(chat, message int64) any {
+				return map[string]any{"message_id": message, "chat": map[string]any{"id": chat + 1}}
+			}
+		}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b, f, issued := testBroker(t)
+				tc.set(f)
+				began := time.Now()
+				if got := send(t.Context(), b, operatorBody); got != 502 || time.Since(began) != tc.took {
+					t.Fatalf("status %d after %v", got, time.Since(began))
+				}
+				if f.polls != 0 || issued.Load() != 0 {
+					t.Fatalf("polls %d issued %d", f.polls, issued.Load())
+				}
+				if got := send(t.Context(), b, operatorBody); got != 429 {
+					t.Fatalf("no cooldown: %d", got)
+				}
+			})
+		})
+	}
+}
+
+func TestOneOutstandingApproval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		codes := make(chan int, 20)
+		for range cap(codes) {
+			go func() { codes <- send(t.Context(), b, operatorBody) }()
+		}
+		for range cap(codes) - 1 {
+			if got := <-codes; got != 429 {
+				t.Fatalf("status %d", got)
+			}
+		}
+		synctest.Wait()
+		time.Sleep(cardCooldown)
+		var out, errOut bytes.Buffer
+		err := execCredential(t.Context(), memoryAPI(t, b), "operator", &out, &errOut)
+		if err == nil || out.Len() != 0 {
+			t.Fatalf("busy: %v", err)
+		}
+		for _, want := range []string{"refused", "confirmation code above is void", "Deny any pending card you did not start", "never approve it", "Retry later"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("message lacks %q: %v", want, err)
+			}
+		}
+		if got := send(t.Context(), b, `{"role":"user"}`); got != 200 {
+			t.Fatalf("user blocked: %d", got)
+		}
+		if f.sent() != 1 || issued.Load() != 0 {
+			t.Fatalf("cards %d issued %d", f.sent(), issued.Load())
+		}
+		f.approve(0)
+		if got := <-codes; got != 200 || issued.Load() != 1 {
+			t.Fatalf("status %d issued %d", got, issued.Load())
+		}
+	})
+}
+
+func TestCooldown(t *testing.T) {
+	for name, end := range map[string]func(*fakeTelegram, context.CancelFunc){
+		"approve":    func(f *fakeTelegram, _ context.CancelFunc) { f.approve(0) },
+		"deny":       func(f *fakeTelegram, _ context.CancelFunc) { f.deny(0) },
+		"disconnect": func(_ *fakeTelegram, stop context.CancelFunc) { stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b, f, _ := testBroker(t)
+				stop, done := start(t, b)
+				time.Sleep(cardCooldown / 2)
+				end(f, stop)
+				<-done
+				time.Sleep(cardCooldown/2 - time.Nanosecond)
+				if got := send(t.Context(), b, operatorBody); got != 429 || f.sent() != 1 {
+					t.Fatalf("no cooldown: %d with %d cards", got, f.sent())
+				}
+				if got := send(t.Context(), b, `{"role":"user"}`); got != 200 {
+					t.Fatalf("user blocked: %d", got)
+				}
+				time.Sleep(time.Nanosecond)
+				_, done = start(t, b)
+				f.approve(1)
+				if got := <-done; got != 200 {
+					t.Fatalf("held past the cooldown: %d", got)
+				}
+			})
+		})
+	}
+}
+
+func TestDisconnectClosesCard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		stop, done := start(t, b)
+		stop()
+		<-done
+		if e := f.edited(); len(e) != 1 || !strings.HasSuffix(e[0], "Cancelled") || issued.Load() != 0 {
+			t.Fatalf("edits %q issued %d", e, issued.Load())
+		}
+	})
+}
+
+func TestDisconnectDuringSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		gate := make(chan struct{})
+		f.reply = func(chat, message int64) any {
+			<-gate
+			return map[string]any{"message_id": message, "chat": map[string]any{"id": chat}}
+		}
+		stop, done := start(t, b)
+		stop()
+		close(gate)
+		<-done
+		if e := f.edited(); len(e) != 1 || !strings.HasSuffix(e[0], "Cancelled") || issued.Load() != 0 {
+			t.Fatalf("edits %q issued %d", e, issued.Load())
+		}
+	})
+}
+
+func TestNoCardForGoneClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		send(ctx, b, operatorBody)
+		if f.sent() != 0 || issued.Load() != 0 {
+			t.Fatalf("cards %d issued %d", f.sent(), issued.Load())
+		}
+		_, done := start(t, b)
+		f.approve(0)
+		if got := <-done; got != 200 {
+			t.Fatalf("slot held: %d", got)
+		}
+	})
+}
+
+func TestApprovalSurvivesCloseFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, _ := testBroker(t)
+		f.hang["answerCallbackQuery"], f.hang["editMessageText"] = true, true
+		_, done := start(t, b)
+		f.approve(0)
+		if got := <-done; got != 200 {
+			t.Fatalf("status %d", got)
+		}
+	})
+}
+
+type lateChannel struct{ err error }
+
+func (lateChannel) notify(context.Context, card) (int64, error)      { return 1, nil }
+func (lateChannel) close(context.Context, card, int64, string) error { return nil }
+func (l lateChannel) verify(ctx context.Context, _ card, _ int64) (bool, error) {
+	<-ctx.Done()
+	return true, l.err
+}
+
+func TestLateApprovalIsRefused(t *testing.T) {
+	for err, want := range map[error]int{nil: 403, errors.New("offline"): 502} {
+		synctest.Test(t, func(t *testing.T) {
+			k := new(fakeBackend)
+			b := &broker{clientKey: "test-key", issuer: k, approval: &approvals{notifier: lateChannel{}, verifier: lateChannel{err}}}
+			if got := send(t.Context(), b, operatorBody); got != want || k.issued.Load() != 0 {
+				t.Fatalf("status %d issued %d", got, k.issued.Load())
+			}
+		})
+	}
+}
+
+func TestLogs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set  func(*fakeTelegram)
+		want string
+	}{
+		"expired":     {func(*fakeTelegram) {}, "result=denied"},
+		"unavailable": {func(f *fakeTelegram) { f.status["sendMessage"] = 401 }, "result=unavailable error=\"HTTP 401\""},
+		"close":       {func(f *fakeTelegram) { f.status["editMessageText"] = 400 }, "approval_close=failed error=\"HTTP 400\""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := captureLog(t)
+			synctest.Test(t, func(t *testing.T) {
+				b, f, _ := testBroker(t)
+				tc.set(f)
+				send(t.Context(), b, operatorBody)
+			})
+			if s := out.String(); !strings.Contains(s, tc.want) || strings.Contains(s, "synthetic-token") || strings.Contains(s, "sensitive") {
+				t.Fatalf("log %q", s)
+			}
+		})
+	}
+}
+
+func TestConfirmationCode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, _ := testBroker(t)
+		client := memoryAPI(t, b)
+		seen := map[string]bool{}
+		for i := range 2 {
+			var out, errOut bytes.Buffer
+			done := make(chan error, 1)
+			go func() { done <- execCredential(t.Context(), client, "operator", &out, &errOut) }()
+			synctest.Wait()
+			text := f.card(i).text
+			f.approve(i)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			code := regexp.MustCompile(`[A-Z2-7]{3}-[A-Z2-7]{3}`).FindString(errOut.String())
+			if code == "" || seen[code] || !strings.Contains(text, code) || strings.Contains(out.String(), code) {
+				t.Fatalf("code %q stderr %q card %q", code, errOut.String(), text)
+			}
+			seen[code] = true
+			var doc struct{ Kind string }
+			if json.Unmarshal(out.Bytes(), &doc) != nil || doc.Kind != "ExecCredential" {
+				t.Fatalf("stdout %q", out.String())
+			}
+			time.Sleep(cardCooldown)
+		}
+		var out, errOut bytes.Buffer
+		if err := execCredential(t.Context(), client, "user", &out, &errOut); err != nil || errOut.Len() != 0 {
+			t.Fatalf("user: %v %q", err, errOut.String())
+		}
+	})
+}
+
 func TestRejectBadCode(t *testing.T) {
-	b, f, issued := testBroker(t, 0)
+	b, f, issued := testBroker(t)
 	for _, code := range []string{"", "ABC234", "abc-234", "ABC-23", "ABC-2345", "ABC-018", "ABC-234\n", "ABC-234? Approve"} {
 		body, _ := json.Marshal(map[string]string{"role": "operator", "code": code})
-		if got := send(t.Context(), b, string(body)); got != 400 {
+		if got := send(t.Context(), b, string(body)); got != http.StatusBadRequest {
 			t.Errorf("code %q: status %d", code, got)
 		}
 	}
 	if got := send(t.Context(), b, `{"role":"operator"}`); got != 400 {
 		t.Errorf("no code: status %d", got)
 	}
-	if f.posts() != 0 || issued.Load() != 0 {
+	if f.sent() != 0 || issued.Load() != 0 {
 		t.Error("card or token for a bad code")
-	}
-}
-
-func TestOneOutstandingApproval(t *testing.T) {
-	b, f, issued := testBroker(t, 0)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	codes := make(chan int, 20)
-	for range cap(codes) {
-		go func() { codes <- send(ctx, b, operatorBody) }()
-	}
-	for range cap(codes) - 1 {
-		if got := <-codes; got != 429 {
-			t.Fatalf("status %d", got)
-		}
-	}
-	eventually(t, func() bool { return f.posts() == 1 })
-	var out, errOut bytes.Buffer
-	err := execCredential(t.Context(), testAPI(t, b), "operator", &out, &errOut)
-	if err == nil || out.Len() != 0 {
-		t.Fatalf("busy: %v", err)
-	}
-	for _, want := range []string{"refused", "confirmation code above is void", "Deny any pending card you did not start", "never approve it", "Retry later"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("message lacks %q: %v", want, err)
-		}
-	}
-	if strings.Contains(err.Error(), "answer") {
-		t.Errorf("message asks to answer the card: %v", err)
-	}
-	if got := send(t.Context(), b, `{"role":"user"}`); got != 200 {
-		t.Fatalf("user blocked: %d", got)
-	}
-	if f.posts() != 1 || issued.Load() != 0 {
-		t.Fatalf("posts %d issued %d", f.posts(), issued.Load())
-	}
-	cancel()
-	<-codes
-}
-
-func TestSlotFreedAfterAnswer(t *testing.T) {
-	for answer, want := range map[string]int{"approve": 200, "deny": 403} {
-		b, f, _ := testBroker(t, 0)
-		f.answer = answer
-		for range 2 {
-			if got := send(t.Context(), b, operatorBody); got != want {
-				t.Fatalf("%s: status %d", answer, got)
-			}
-		}
-		if f.posts() != 2 || f.cancels() != 0 {
-			t.Fatalf("%s: posts %d cancels %d", answer, f.posts(), f.cancels())
-		}
-	}
-}
-
-func TestDisconnectCancelsCard(t *testing.T) {
-	b, f, issued := testBroker(t, 0)
-	client := testAPI(t, b)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- execCredential(ctx, client, "operator", new(bytes.Buffer), new(bytes.Buffer)) }()
-	eventually(t, func() bool { return f.posts() == 1 })
-	cancel()
-	if <-done == nil {
-		t.Fatal("cancelled request succeeded")
-	}
-	eventually(t, func() bool { return f.cancels() == 1 })
-	if f.canceled[0] != "12345678-1234-1234-1234-000000000000" || issued.Load() != 0 {
-		t.Fatalf("cancelled %v issued %d", f.canceled, issued.Load())
-	}
-	f.set(func() { f.answer = "approve" })
-	eventually(t, func() bool { return send(t.Context(), b, operatorBody) == 200 })
-}
-
-func TestDisconnectDuringCreate(t *testing.T) {
-	b, f, issued := testBroker(t, 0)
-	gate := make(chan struct{})
-	f.createGate = gate
-	cancel, done := pendingRequest(t, b, f)
-	cancel()
-	close(gate)
-	<-done
-	if f.cancels() != 1 || issued.Load() != 0 {
-		t.Fatalf("cancels %d issued %d", f.cancels(), issued.Load())
-	}
-}
-
-func TestTimeoutCancelsCard(t *testing.T) {
-	b, f, issued := testBroker(t, 400*time.Millisecond)
-	if got := send(t.Context(), b, operatorBody); got != 403 {
-		t.Fatalf("status %d", got)
-	}
-	if f.cancels() != 1 || issued.Load() != 0 {
-		t.Fatalf("cancels %d issued %d", f.cancels(), issued.Load())
-	}
-	f.answer = "approve"
-	if got := send(t.Context(), b, operatorBody); got != 200 {
-		t.Fatalf("slot held: %d", got)
-	}
-}
-
-func TestSlotHeldUntilExpiry(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		set     func(*fakeHuginn)
-		cancels int
-	}{
-		{"cancel fails", func(f *fakeHuginn) { f.cancelCode, f.expiry = 500, time.Now() }, 1},
-		{"ambiguous create", func(f *fakeHuginn) { f.createCode = 502 }, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const lifetime = 500 * time.Millisecond
-			b, f, issued := testBroker(t, lifetime)
-			b.approval.cooldown = lifetime / 5
-			tc.set(f)
-			start := time.Now()
-			if got := send(t.Context(), b, operatorBody); got != 403 && got != 502 {
-				t.Fatalf("status %d", got)
-			}
-			if got := send(t.Context(), b, operatorBody); got != 429 {
-				t.Fatalf("slot not held: %d", got)
-			}
-			time.Sleep(2 * b.approval.cooldown)
-			if got := send(t.Context(), b, operatorBody); got != 429 {
-				t.Fatalf("hold cut to the cooldown: %d", got)
-			}
-			if f.posts() != 1 || f.cancels() != tc.cancels || issued.Load() != 0 {
-				t.Fatalf("posts %d cancels %d issued %d", f.posts(), f.cancels(), issued.Load())
-			}
-			f.set(func() { f.createCode, f.cancelCode, f.answer, f.expiry = 0, 0, "approve", time.Now().Add(time.Minute) })
-			eventually(t, func() bool { return send(t.Context(), b, operatorBody) == 200 })
-			if time.Since(start) < lifetime {
-				t.Error("released early")
-			}
-		})
-	}
-}
-
-func TestRefusedCreateFreesSlot(t *testing.T) {
-	b, f, _ := testBroker(t, 0)
-	b.approval.cooldown = 0 // the default must not apply to a refused create
-	f.createCode = 400
-	for range 2 {
-		if got := send(t.Context(), b, operatorBody); got != 502 {
-			t.Fatalf("status %d", got)
-		}
-	}
-}
-
-const testCooldown = 500 * time.Millisecond
-
-// cooledDown checks that operator requests stay refused until the cooldown ends.
-func cooledDown(t *testing.T, b *broker, f *fakeHuginn, created time.Time) {
-	t.Helper()
-	posts := f.posts()
-	for range 20 {
-		if got := send(t.Context(), b, operatorBody); got != 429 {
-			t.Fatalf("no cooldown: %d", got)
-		}
-	}
-	if got := send(t.Context(), b, `{"role":"user"}`); got != 200 || f.posts() != posts {
-		t.Fatalf("user %d posts %d", got, f.posts())
-	}
-	f.set(func() { f.answer = "approve" })
-	eventually(t, func() bool { return send(t.Context(), b, operatorBody) == 200 })
-	if time.Since(created) < testCooldown || f.posts() != posts+1 {
-		t.Fatalf("released after %v with %d cards", time.Since(created), f.posts()-posts)
-	}
-}
-
-func TestCooldownAfterAnswer(t *testing.T) {
-	for answer, want := range map[string]int{"approve": 200, "deny": 403} {
-		t.Run(answer, func(t *testing.T) {
-			b, f, _ := testBroker(t, 0)
-			b.approval.cooldown, f.answer = testCooldown, answer
-			start := time.Now()
-			if got := send(t.Context(), b, operatorBody); got != want {
-				t.Fatalf("status %d", got)
-			}
-			cooledDown(t, b, f, start)
-		})
-	}
-}
-
-func TestCooldownAfterDisconnect(t *testing.T) {
-	b, f, _ := testBroker(t, 0)
-	b.approval.cooldown = testCooldown
-	start := time.Now()
-	cancel, done := pendingRequest(t, b, f)
-	cancel()
-	<-done
-	if f.cancels() != 1 {
-		t.Fatalf("cancels %d", f.cancels())
-	}
-	cooledDown(t, b, f, start)
-}
-
-func TestCooldownOutlastsShortHold(t *testing.T) {
-	b, f, _ := testBroker(t, testCooldown/5)
-	b.approval.cooldown, f.createCode = testCooldown, 502
-	start := time.Now()
-	if got := send(t.Context(), b, operatorBody); got != 502 {
-		t.Fatalf("status %d", got)
-	}
-	time.Sleep(testCooldown / 2)
-	f.set(func() { f.createCode = 0 })
-	cooledDown(t, b, f, start)
-}
-
-func TestDefaultCooldown(t *testing.T) {
-	b, f, _ := testBroker(t, 0)
-	b.approval.cooldown, f.answer = 0, "approve"
-	if got := send(t.Context(), b, operatorBody); got != 200 {
-		t.Fatalf("status %d", got)
-	}
-	if got := send(t.Context(), b, operatorBody); got != 429 {
-		t.Fatalf("no default cooldown: %d", got)
-	}
-}
-
-func TestNoCardForGoneClient(t *testing.T) {
-	b, f, issued := testBroker(t, 0)
-	b.approval.cooldown, f.answer = 0, "approve"
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	send(ctx, b, operatorBody)
-	if f.posts() != 0 || issued.Load() != 0 {
-		t.Fatalf("posts %d issued %d", f.posts(), issued.Load())
-	}
-	if got := send(t.Context(), b, operatorBody); got != 200 {
-		t.Fatalf("slot held: %d", got)
 	}
 }

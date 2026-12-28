@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"sync/atomic"
 	"time"
 )
 
@@ -23,9 +22,8 @@ type backend interface {
 
 type broker struct {
 	clientKey string
-	approval  huginn
+	approval  *approvals
 	issuer    backend
-	pending   atomic.Bool // set while this process refuses new operator cards
 }
 
 func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,21 +53,15 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ttl := time.Hour
 	if req.Role == "operator" {
 		ttl = 30 * time.Minute
-		if !b.pending.CompareAndSwap(false, true) {
-			http.Error(w, "operator requests are temporarily refused", 429)
-			return
-		}
-		held, err := b.approval.authorize(ctx, id, req.Code)
-		if wait := time.Until(held); wait > 0 {
-			time.AfterFunc(wait, func() { b.pending.Store(false) })
-		} else {
-			b.pending.Store(false)
-		}
-		if err != nil {
-			log.Printf("request=%s role=operator result=denied", id)
-			if errors.Is(err, errDenied) {
+		if err := b.approval.authorize(ctx, id, req.Code, ttl); err != nil {
+			switch {
+			case errors.Is(err, errBusy):
+				http.Error(w, "operator requests are temporarily refused", 429)
+			case errors.Is(err, errDenied):
+				log.Printf("request=%s role=operator result=denied", id)
 				http.Error(w, "operator access denied", 403)
-			} else {
+			default:
+				log.Printf("request=%s role=operator result=unavailable error=%q", id, err)
 				http.Error(w, "approval unavailable", 502)
 			}
 			return

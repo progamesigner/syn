@@ -1,0 +1,162 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	telegramURL = "https://api.telegram.org"
+	pollWait    = 25 * time.Second
+	pollRetry   = time.Second
+)
+
+var telegramToken = regexp.MustCompile("^[0-9]+:[A-Za-z0-9_-]+$")
+
+// telegram sends a card to one chat and accepts button presses from one user.
+type telegram struct {
+	url, token string
+	chat, user int64
+	client     *http.Client
+}
+
+type telegramMessage struct {
+	ID   int64 `json:"message_id"`
+	Chat struct{ ID int64 }
+}
+
+type telegramUpdate struct {
+	ID    int64 `json:"update_id"`
+	Press *struct {
+		ID      string
+		From    struct{ ID int64 }
+		Message *telegramMessage
+		Data    string
+	} `json:"callback_query"`
+}
+
+// call never returns an error that contains the URL, because the URL contains the token.
+func (t telegram) call(ctx context.Context, method string, body, out any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url+"/bot"+t.token+"/"+method, bytes.NewReader(b))
+	if err != nil {
+		return errors.New("invalid Telegram request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		var u *url.Error
+		if errors.As(err, &u) {
+			return u.Err
+		}
+		return errors.New("Telegram request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return statusError(resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	var envelope struct {
+		OK     bool
+		Result json.RawMessage
+	}
+	if json.Unmarshal(data, &envelope) != nil || !envelope.OK || json.Unmarshal(envelope.Result, out) != nil {
+		return errors.New("invalid Telegram response")
+	}
+	return nil
+}
+
+func (t telegram) notify(ctx context.Context, c card) (int64, error) {
+	var sent telegramMessage
+	err := t.call(ctx, "sendMessage", map[string]any{
+		"chat_id": t.chat, "text": c.prompt,
+		"reply_markup": map[string]any{"inline_keyboard": [][]map[string]string{{
+			{"text": "Approve", "callback_data": "approve:" + c.id},
+			{"text": "Deny", "callback_data": "deny:" + c.id},
+		}}},
+	}, &sent)
+	if err != nil {
+		return 0, err
+	}
+	if sent.ID == 0 || sent.Chat.ID != t.chat {
+		return 0, errors.New("unexpected Telegram message")
+	}
+	return sent.ID, nil
+}
+
+// close replaces the text, which also removes the buttons.
+func (t telegram) close(ctx context.Context, c card, message int64, outcome string) error {
+	var edited json.RawMessage
+	return t.call(ctx, "editMessageText", map[string]any{
+		"chat_id": t.chat, "message_id": message, "text": c.prompt + "\n\n" + outcome,
+	}, &edited)
+}
+
+func (t telegram) verify(ctx context.Context, c card, message int64) (bool, error) {
+	// Update IDs restart at random after an idle week, so the offset lasts for one card only.
+	var offset int64
+	var failed error // the last poll's failure, unless the context caused it
+	for {
+		updates, err := t.poll(ctx, offset)
+		if ctx.Err() != nil {
+			return false, failed
+		}
+		failed = err
+		if err != nil {
+			var status statusError
+			if errors.As(err, &status) && status >= 400 && status < 500 && status != 409 && status != 429 {
+				return false, err
+			}
+			select {
+			case <-ctx.Done():
+				return false, failed
+			case <-time.After(pollRetry):
+			}
+			continue
+		}
+		for _, u := range updates {
+			offset = u.ID + 1
+			p := u.Press
+			if p == nil || p.Message == nil || p.From.ID != t.user || p.Message.Chat.ID != t.chat || p.Message.ID != message {
+				continue
+			}
+			action, id, _ := strings.Cut(p.Data, ":")
+			if id != c.id || (action != "approve" && action != "deny") {
+				continue
+			}
+			t.acknowledge(ctx, p.ID)
+			return action == "approve", nil
+		}
+	}
+}
+
+func (t telegram) poll(ctx context.Context, offset int64) (updates []telegramUpdate, err error) {
+	ctx, cancel := context.WithTimeout(ctx, pollWait+5*time.Second)
+	defer cancel()
+	err = t.call(ctx, "getUpdates", map[string]any{
+		"offset": offset, "timeout": int(pollWait / time.Second), "allowed_updates": []string{"callback_query"},
+	}, &updates)
+	return updates, err
+}
+
+// acknowledge only stops the button's progress bar, so its failure changes nothing.
+func (t telegram) acknowledge(ctx context.Context, query string) {
+	ctx, cancel := context.WithTimeout(ctx, closeTimeout)
+	defer cancel()
+	var done bool
+	_ = t.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": query}, &done)
+}

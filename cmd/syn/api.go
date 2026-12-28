@@ -60,7 +60,7 @@ func newAPI(endpoint, keyFile, caFile string) (api, error) {
 	}}, nil
 }
 
-func (a api) call(ctx context.Context, method, path, id string, body, out any) error {
+func (a api) call(ctx context.Context, method, path string, body, out any) error {
 	var in io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -80,9 +80,6 @@ func (a api) call(ctx context.Context, method, path, id string, body, out any) e
 	req.Header.Set("Authorization", "Bearer "+key)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
-	}
-	if id != "" {
-		req.Header.Set("Idempotency-Key", id)
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {

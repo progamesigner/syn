@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -32,37 +34,76 @@ func run(args []string) error {
 	if len(args) != 1 || args[0] != "serve" {
 		return errors.New("usage: syn serve | syn credential user | syn credential operator")
 	}
-	for _, k := range []string{"SYN_CLUSTER", "SYN_CLIENT_KEY_FILE", "SYN_TLS_CERT_FILE", "SYN_TLS_KEY_FILE", "HUGINN_URL", "HUGINN_KEY_FILE", "HUGINN_ACCOUNT", "HUGINN_CHANNEL", "HUGINN_CHAT"} {
+	for _, k := range []string{"SYN_TLS_CERT_FILE", "SYN_TLS_KEY_FILE"} {
 		if env(k) == "" {
 			return fmt.Errorf("missing %s", k)
 		}
-	}
-	ns := env("SYN_NAMESPACE")
-	if ns == "" {
-		ns = "default"
-	}
-	if len(ns) > 63 || !regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$").MatchString(ns) {
-		return errors.New("invalid namespace")
-	}
-	key, err := readKey(env("SYN_CLIENT_KEY_FILE"))
-	if err != nil {
-		return err
-	}
-	if len(key) < 32 {
-		return errors.New("client key must be at least 32 bytes")
 	}
 	k, err := newAPI("https://kubernetes.default.svc", saDir+"token", saDir+"ca.crt")
 	if err != nil {
 		return err
 	}
-	h, err := newAPI(env("HUGINN_URL"), env("HUGINN_KEY_FILE"), env("HUGINN_CA_FILE"))
+	handler, err := newBroker(env, k)
 	if err != nil {
 		return err
 	}
-	handler := &broker{clientKey: key, issuer: kubernetes{k, ns}, approval: huginn{
-		api: h, account: env("HUGINN_ACCOUNT"), channel: env("HUGINN_CHANNEL"), chat: env("HUGINN_CHAT"), namespace: ns, cluster: env("SYN_CLUSTER"),
-	}}
 	server := http.Server{Addr: ":8443", Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: time.Minute,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	return server.ListenAndServeTLS(env("SYN_TLS_CERT_FILE"), env("SYN_TLS_KEY_FILE"))
+}
+
+func newBroker(env func(string) string, k api) (*broker, error) {
+	for _, k := range []string{"SYN_CLUSTER", "SYN_CLIENT_KEY_FILE", "TELEGRAM_TOKEN_FILE", "TELEGRAM_CHAT_ID", "TELEGRAM_USER_ID"} {
+		if env(k) == "" {
+			return nil, fmt.Errorf("missing %s", k)
+		}
+	}
+	accounts, err := namespace(env, "SYN_ACCOUNT_NAMESPACE")
+	if err != nil {
+		return nil, err
+	}
+	target, err := namespace(env, "SYN_TARGET_NAMESPACE")
+	if err != nil {
+		return nil, err
+	}
+	key, err := readKey(env("SYN_CLIENT_KEY_FILE"))
+	if err != nil {
+		return nil, err
+	}
+	if len(key) < 32 {
+		return nil, errors.New("client key must be at least 32 bytes")
+	}
+	token, err := readKey(env("TELEGRAM_TOKEN_FILE"))
+	if err != nil {
+		return nil, err
+	}
+	if !telegramToken.MatchString(token) {
+		return nil, errors.New("invalid Telegram token")
+	}
+	chat, err := strconv.ParseInt(env("TELEGRAM_CHAT_ID"), 10, 64)
+	if err != nil || chat == 0 {
+		return nil, errors.New("invalid TELEGRAM_CHAT_ID")
+	}
+	user, err := strconv.ParseInt(env("TELEGRAM_USER_ID"), 10, 64)
+	if err != nil || user <= 0 {
+		return nil, errors.New("invalid TELEGRAM_USER_ID")
+	}
+	t, err := newAPI(telegramURL, "", "")
+	if err != nil {
+		return nil, err
+	}
+	channel := telegram{url: t.url, token: token, chat: chat, user: user, client: t.client}
+	return &broker{clientKey: key, issuer: kubernetes{k, accounts}, approval: &approvals{
+		notifier: channel, verifier: channel, cluster: env("SYN_CLUSTER"), namespace: target,
+	}}, nil
+}
+
+var namespaceName = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+func namespace(env func(string) string, name string) (string, error) {
+	ns := cmp.Or(env(name), "default")
+	if len(ns) > 63 || !namespaceName.MatchString(ns) {
+		return "", fmt.Errorf("invalid %s", name)
+	}
+	return ns, nil
 }
