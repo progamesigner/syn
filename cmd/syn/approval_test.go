@@ -93,6 +93,7 @@ func TestAnswers(t *testing.T) {
 				if got := <-done; got != tc.code || issued.Load() != tc.issued {
 					t.Fatalf("status %d issued %d", got, issued.Load())
 				}
+				synctest.Wait()
 				if e := f.edited(); len(e) != 1 || e[0] != text+"\n\n"+tc.outcome || len(f.acks) != 1 {
 					t.Fatalf("edits %q acks %d", e, len(f.acks))
 				}
@@ -322,9 +323,52 @@ func TestApprovalSurvivesCloseFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b, f, _ := testBroker(t)
 		f.hang["answerCallbackQuery"], f.hang["editMessageText"] = true, true
+		defer time.Sleep(closeTimeout)
 		_, done := start(t, b)
 		f.approve(0)
 		if got := <-done; got != 200 {
+			t.Fatalf("status %d", got)
+		}
+	})
+}
+
+func TestLastSecondAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		f.hang["answerCallbackQuery"] = true
+		defer time.Sleep(closeTimeout)
+		_, done := start(t, b)
+		time.Sleep(cardLifetime - time.Second)
+		f.approve(0)
+		if got := <-done; got != 200 || issued.Load() != 1 {
+			t.Fatalf("status %d issued %d", got, issued.Load())
+		}
+		if e := f.edited(); len(e) != 1 || !strings.HasSuffix(e[0], "Approved") {
+			t.Fatalf("edits %q", e)
+		}
+	})
+}
+
+func TestUnconfirmedCardIsUseless(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, issued := testBroker(t)
+		f.reply = func(chat, message int64) any {
+			if message == 1 {
+				time.Sleep(sendTimeout + time.Second)
+			}
+			return map[string]any{"message_id": message, "chat": map[string]any{"id": chat}}
+		}
+		if got := send(t.Context(), b, operatorBody); got != 502 || len(f.edited()) != 0 {
+			t.Fatalf("status %d", got)
+		}
+		time.Sleep(cardCooldown)
+		f.approve(0)
+		_, done := start(t, b)
+		if len(done) != 0 || issued.Load() != 0 {
+			t.Fatal("an unconfirmed card counted")
+		}
+		f.deny(1)
+		if got := <-done; got != 403 {
 			t.Fatalf("status %d", got)
 		}
 	})

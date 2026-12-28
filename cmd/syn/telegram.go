@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,6 +18,8 @@ const (
 	telegramURL = "https://api.telegram.org"
 	pollWait    = 25 * time.Second
 	pollRetry   = time.Second
+	pollLimit   = 10 // updates per poll, so that long messages fit in replyLimit
+	replyLimit  = 4 << 20
 )
 
 var telegramToken = regexp.MustCompile("^[0-9]+:[A-Za-z0-9_-]+$")
@@ -43,6 +46,24 @@ type telegramUpdate struct {
 	} `json:"callback_query"`
 }
 
+// rateLimit is an HTTP 429 with the number of seconds to wait.
+type rateLimit int
+
+func (rateLimit) Error() string { return statusError(429).Error() }
+
+// connectionError drops any text the server sent, because it could repeat the token in the URL.
+func connectionError(err error) error {
+	var u *url.Error
+	if errors.As(err, &u) {
+		err = u.Err
+	}
+	var n net.Error
+	if errors.As(err, &n) {
+		return n
+	}
+	return errors.New("Telegram request failed")
+}
+
 // call never returns an error that contains the URL, because the URL contains the token.
 func (t telegram) call(ctx context.Context, method string, body, out any) error {
 	b, err := json.Marshal(body)
@@ -56,19 +77,24 @@ func (t telegram) call(ctx context.Context, method string, body, out any) error 
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := t.client.Do(req)
 	if err != nil {
-		var u *url.Error
-		if errors.As(err, &u) {
-			return u.Err
-		}
-		return errors.New("Telegram request failed")
+		return connectionError(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 429 {
+		var refusal struct {
+			Parameters struct {
+				RetryAfter int `json:"retry_after"`
+			}
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, replyLimit)).Decode(&refusal)
+		return rateLimit(refusal.Parameters.RetryAfter)
+	}
 	if resp.StatusCode != 200 {
 		return statusError(resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, replyLimit))
 	if err != nil {
-		return err
+		return connectionError(err)
 	}
 	var envelope struct {
 		OK     bool
@@ -109,22 +135,31 @@ func (t telegram) close(ctx context.Context, c card, message int64, outcome stri
 func (t telegram) verify(ctx context.Context, c card, message int64) (bool, error) {
 	// Update IDs restart at random after an idle week, so the offset lasts for one card only.
 	var offset int64
-	var failed error // the last poll's failure, unless the context caused it
+	var failed error // the last completed poll's failure
 	for {
+		began := time.Now()
 		updates, err := t.poll(ctx, offset)
 		if ctx.Err() != nil {
+			// A poll that was still waiting for a press had recovered.
+			if time.Since(began) > pollRetry {
+				failed = nil
+			}
 			return false, failed
 		}
 		failed = err
 		if err != nil {
 			var status statusError
-			if errors.As(err, &status) && status >= 400 && status < 500 && status != 409 && status != 429 {
+			if errors.As(err, &status) && status >= 400 && status < 500 && status != 409 {
 				return false, err
+			}
+			wait := pollRetry
+			var limited rateLimit
+			if errors.As(err, &limited) {
+				wait = max(wait, time.Duration(limited)*time.Second)
 			}
 			select {
 			case <-ctx.Done():
-				return false, failed
-			case <-time.After(pollRetry):
+			case <-time.After(wait):
 			}
 			continue
 		}
@@ -138,7 +173,8 @@ func (t telegram) verify(ctx context.Context, c card, message int64) (bool, erro
 			if id != c.id || (action != "approve" && action != "deny") {
 				continue
 			}
-			t.acknowledge(ctx, p.ID)
+			// The answer already counts, so it must not wait for this.
+			go t.acknowledge(context.WithoutCancel(ctx), p.ID)
 			return action == "approve", nil
 		}
 	}
@@ -148,7 +184,7 @@ func (t telegram) poll(ctx context.Context, offset int64) (updates []telegramUpd
 	ctx, cancel := context.WithTimeout(ctx, pollWait+5*time.Second)
 	defer cancel()
 	err = t.call(ctx, "getUpdates", map[string]any{
-		"offset": offset, "timeout": int(pollWait / time.Second), "allowed_updates": []string{"callback_query"},
+		"offset": offset, "limit": pollLimit, "timeout": int(pollWait / time.Second), "allowed_updates": []string{"callback_query"},
 	}, &updates)
 	return updates, err
 }

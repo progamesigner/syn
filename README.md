@@ -27,7 +27,7 @@ For each operator request the plugin prints a random confirmation code to stderr
 
 A server allows one pending operator approval and rejects other operator requests with HTTP 429 until it ends. It also rejects them for at least 10 seconds after it tries to send a card, even if that approval has already ended.
 
-Syn keeps the pending approval in memory. A card stops working once it is answered, two minutes pass, the client disconnects or Syn restarts. Syn then edits the message to show the outcome and remove the buttons. If that edit fails, or Syn restarts first, the old buttons stay visible but do nothing. The limits are per server process, so run a single replica.
+Syn keeps the pending approval in memory. A card stops working once it is answered, two minutes pass, the client disconnects or Syn restarts. Syn then edits the message to show the outcome and remove the buttons. If that edit fails, Syn restarts first or Telegram takes more than 10 seconds to confirm a new card, the old buttons stay visible but do nothing. The limits are per server process, so run a single replica.
 
 Approval covers one issuance. Anyone holding the resulting bearer token can use its permissions until expiry. Syn keeps no disk cache. A separate kubectl process may need another approval even if the previous token has time left.
 

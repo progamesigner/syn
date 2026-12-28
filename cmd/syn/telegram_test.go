@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -44,6 +49,7 @@ type fakeTelegram struct {
 	polls   int
 	status  map[string]int  // forced HTTP status by method
 	hang    map[string]bool // methods that never answer
+	retry   int             // retry_after in failed answers
 	reply   func(chat int64, message int64) any
 }
 
@@ -117,6 +123,7 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Message int64 `json:"message_id"`
 		Offset  int64
 		Timeout int
+		Limit   int
 		Allowed []string `json:"allowed_updates"`
 		Text    string
 		Query   string `json:"callback_query_id"`
@@ -139,7 +146,7 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if status != 0 {
 		w.WriteHeader(status)
-		fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":"sensitive"}`, status)
+		fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":"sensitive","parameters":{"retry_after":%d}}`, status, f.retry)
 		return
 	}
 	var result any = true
@@ -179,6 +186,9 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if updates == nil {
 			updates = []map[string]any{}
+		}
+		if limit := cmp.Or(body.Limit, 100); len(updates) > limit {
+			updates = updates[:limit]
 		}
 		result = updates
 	case "answerCallbackQuery":
@@ -298,6 +308,65 @@ func TestPollFails(t *testing.T) {
 	}
 }
 
+func TestPollRecoversThenExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, _ := testBroker(t)
+		_, done := start(t, b)
+		time.Sleep(99 * time.Second)
+		f.set(func() { f.status["getUpdates"] = 500 })
+		time.Sleep(1500 * time.Millisecond)
+		f.set(func() { f.status["getUpdates"] = 0 })
+		if got := <-done; got != 403 {
+			t.Fatalf("status %d", got)
+		}
+		if e := f.edited(); len(e) != 1 || !strings.HasSuffix(e[0], "Expired") {
+			t.Fatalf("edits %q", e)
+		}
+	})
+}
+
+func TestPollWaitsAsLongAsTold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, _ := testBroker(t)
+		f.status["getUpdates"], f.retry = 429, 60
+		var calls atomic.Int32
+		ch := f.channel()
+		ch.client = &http.Client{Transport: memory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/getUpdates") {
+				calls.Add(1)
+			}
+			f.ServeHTTP(w, r)
+		})}}
+		b.approval.verifier = ch
+		_, done := start(t, b)
+		f.approve(0)
+		time.Sleep(59 * time.Second)
+		f.set(func() { f.status["getUpdates"] = 0 })
+		synctest.Wait()
+		if calls.Load() != 1 || len(done) != 0 {
+			t.Fatalf("%d polls before the wait ended", calls.Load())
+		}
+		if got := <-done; got != 200 || calls.Load() != 2 {
+			t.Fatalf("status %d after %d polls", got, calls.Load())
+		}
+	})
+}
+
+func TestLargeBacklog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f, _ := testBroker(t)
+		text := strings.Repeat("x", 300_000)
+		for range 20 {
+			f.queue(map[string]any{"message": map[string]any{"text": text}})
+		}
+		_, done := start(t, b)
+		f.approve(0)
+		if got := <-done; got != 200 {
+			t.Fatalf("status %d", got)
+		}
+	})
+}
+
 func TestStalledPollIsRetried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b, f, _ := testBroker(t)
@@ -319,10 +388,27 @@ func TestTokenStaysSecret(t *testing.T) {
 			http.Error(w, r.URL.String(), status)
 		})}}
 	}
+	badLocation := &http.Client{Transport: memory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", r.URL.String()+"%zz")
+		w.WriteHeader(302)
+	})}}
+	// The standard library quotes a malformed response in its error.
+	badProtocol := &http.Client{Transport: &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			r, err := http.ReadRequest(bufio.NewReader(server))
+			if err == nil {
+				_, _ = io.Copy(io.Discard, r.Body)
+				fmt.Fprintf(server, "%s\r\n\r\n", r.URL)
+			}
+		}()
+		return client, nil
+	}}}
 	broken := httptest.NewTLSServer(http.NotFoundHandler())
 	broken.Close()
 	for name, client := range map[string]*http.Client{
-		"dial": broken.Client(), "redirect": refused(302), "refused": refused(401), "malformed": refused(200),
+		"dial": broken.Client(), "redirect": refused(302), "refused": refused(401), "malformed": refused(200), "bad location": badLocation, "bad protocol": badProtocol,
 	} {
 		t.Run(name, func(t *testing.T) {
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
