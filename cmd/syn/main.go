@@ -92,6 +92,8 @@ func newBroker(env func(string) string, k api) (*broker, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Find a dead connection within sendTimeout, so that the next card or poll uses a new one.
+	t.client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
 	channel := telegram{url: t.url, token: token, chat: chat, user: user, client: t.client}
 	return &broker{clientKey: key, issuer: kubernetes{k, accounts}, approval: &approvals{
 		notifier: channel, verifier: channel, cluster: env("SYN_CLUSTER"), namespace: target,

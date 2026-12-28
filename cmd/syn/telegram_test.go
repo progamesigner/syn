@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -426,6 +429,38 @@ func TestTokenStaysSecret(t *testing.T) {
 					if s := fmt.Sprintf("%v %+v %#v", e, e, e); strings.Contains(s, secret) {
 						t.Errorf("token in error %T", e)
 					}
+				}
+			}
+		})
+	}
+}
+
+func TestCertificateErrorsAreLogged(t *testing.T) {
+	s := httptest.NewUnstartedServer(http.NotFoundHandler())
+	s.Config.ErrorLog = log.New(io.Discard, "", 0)
+	s.StartTLS()
+	defer s.Close()
+	roots := s.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	for want, config := range map[string]*tls.Config{
+		"signed by unknown authority": {RootCAs: x509.NewCertPool()},
+		"not wrong.test":              {RootCAs: roots, ServerName: "wrong.test"},
+		"has expired":                 {RootCAs: roots, Time: func() time.Time { return time.Now().AddDate(200, 0, 0) }},
+	} {
+		t.Run(want, func(t *testing.T) {
+			b, f, issued := testBroker(t)
+			ch := f.channel()
+			ch.url, ch.client = s.URL, &http.Client{Transport: &http.Transport{TLSClientConfig: config}}
+			b.approval.notifier = ch
+			out := captureLog(t)
+			if got := send(t.Context(), b, operatorBody); got != 502 || issued.Load() != 0 {
+				t.Fatalf("status %d issued %d", got, issued.Load())
+			}
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("no reason in %q", out)
+			}
+			for _, secret := range []string{"synthetic-token", s.URL, "/bot"} {
+				if strings.Contains(out.String(), secret) {
+					t.Errorf("%q in %q", secret, out)
 				}
 			}
 		})

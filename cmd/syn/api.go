@@ -44,7 +44,7 @@ func newAPI(endpoint, keyFile, caFile string) (api, error) {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	// Without pings, HTTP/2 keeps reusing a connection that died silently.
-	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 15 * time.Second}
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {

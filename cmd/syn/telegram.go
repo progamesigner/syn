@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -51,11 +52,16 @@ type rateLimit int
 
 func (rateLimit) Error() string { return statusError(429).Error() }
 
-// connectionError drops any text the server sent, because it could repeat the token in the URL.
+// connectionError drops any text sent in a response, because it could repeat the token in the URL.
 func connectionError(err error) error {
 	var u *url.Error
 	if errors.As(err, &u) {
 		err = u.Err
+	}
+	// Certificates are checked before the token is sent, so this error cannot repeat it.
+	var c *tls.CertificateVerificationError
+	if errors.As(err, &c) {
+		return c
 	}
 	var n net.Error
 	if errors.As(err, &n) {
