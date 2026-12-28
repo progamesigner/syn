@@ -14,6 +14,16 @@ go test -race ./...
 
 The tests use a fake Telegram API and never contact the real one. With kubectl on PATH the suite also launches the compiled plugin through kubectl for both roles.
 
+Checks also build the container for `linux/amd64` and `linux/arm64`. They start each image as UID 65532 with a read-only root, no capabilities and no network access, then check HTTPS authentication using disposable fixtures. To run this check locally with Docker, build the image and run `bash scripts/check-image.sh syn:test`.
+
+## Publish the image
+
+A push to `main` runs Checks before publishing the private image `ghcr.io/progamesigner/syn:sha-<first-seven-commit-characters>`. Pushes to other branches run Checks without publishing. Existing commit images are preserved, and their full revision label must match the commit.
+
+A `vX.Y.Z` tag, including a prerelease such as `v0.1.0-rc.1`, promotes that commit's existing image to `X.Y.Z` without rebuilding. Release requires the tagged commit to belong to `main` and have a successful main Publish run. It verifies the full revision label and the promoted digest, and refuses to replace a version with a different image. No `latest` or abbreviated version tags are published.
+
+Wait for the exact main commit's Publish run to pass before creating a signed version tag. The workflows do not create a GitHub Release or deploy the service. Syn has no runtime version declaration; the Git tag and image digest identify the release.
+
 ## Access policy
 
 | Role | Requested lifetime | Approval |

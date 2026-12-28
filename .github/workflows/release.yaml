@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags: [v*]
+
+concurrency:
+  group: ${{ github.workflow }}-releases
+  queue: max
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify the tag and successful main publish
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+        git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+        current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+        [[ $current == "$GITHUB_SHA" ]]
+        endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/publish.yaml/runs"
+        gh api "$endpoint?branch=main&event=push&head_sha=$GITHUB_SHA&status=success" > "$RUNNER_TEMP/runs.json"
+        jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success")' "$RUNNER_TEMP/runs.json"
+
+  promote:
+    needs: verify
+    permissions:
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAGE: ghcr.io/progamesigner/syn
+    steps:
+    - name: Require a private package
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api users/progamesigner/packages/container/syn --jq '.visibility == "private"' | grep -qx true
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Promote the published digest
+      run: |
+        source="$IMAGE:sha-${GITHUB_SHA:0:7}"
+        digest=$(docker buildx imagetools inspect "$source" --format '{{.Manifest.Digest}}')
+        [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+        source="$IMAGE@$digest"
+        docker buildx imagetools inspect "$source" --format '{{json .Image}}' > "$RUNNER_TEMP/image.json"
+        jq -e --arg sha "$GITHUB_SHA" 'length > 0 and all(.[]; .config.Labels["org.opencontainers.image.revision"] == $sha)' "$RUNNER_TEMP/image.json"
+        target="$IMAGE:${GITHUB_REF_NAME#v}"
+        if docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}' > "$RUNNER_TEMP/existing-digest" 2> "$RUNNER_TEMP/image-error"; then
+          [[ $(cat "$RUNNER_TEMP/existing-digest") == "$digest" ]]
+        else
+          grep -q 'not found' "$RUNNER_TEMP/image-error"
+          docker buildx imagetools create --prefer-index=false "--tag=$target" "$source"
+        fi
+        promoted=$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')
+        [[ $promoted == "$digest" ]]
