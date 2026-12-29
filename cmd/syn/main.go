@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -14,25 +15,31 @@ import (
 	"time"
 )
 
+var version = "dev"
+
 const saDir = "/var/run/secrets/kubernetes.io/serviceaccount/"
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(args []string) error {
+func run(args []string, out io.Writer) error {
+	if len(args) == 1 && args[0] == "version" {
+		fmt.Fprintln(out, version)
+		return nil
+	}
 	env := os.Getenv
 	if len(args) == 2 && args[0] == "credential" && (args[1] == "user" || args[1] == "operator") {
 		client, err := newAPI(env("SYN_URL"), env("SYN_CLIENT_KEY_FILE"), env("SYN_CA_FILE"))
 		if err != nil {
 			return err
 		}
-		return execCredential(context.Background(), client, args[1], os.Stdout, os.Stderr)
+		return execCredential(context.Background(), client, args[1], out, os.Stderr)
 	}
 	if len(args) != 1 || args[0] != "serve" {
-		return errors.New("usage: syn serve | syn credential user | syn credential operator")
+		return errors.New("usage: syn serve | syn credential user | syn credential operator | syn version")
 	}
 	for _, k := range []string{"SYN_TLS_CERT_FILE", "SYN_TLS_KEY_FILE"} {
 		if env(k) == "" {
