@@ -2,7 +2,8 @@ name: Publish
 
 on:
   push:
-    branches: [main]
+    branches:
+    - main
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,22 +23,8 @@ jobs:
       contents: read
       packages: write
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      IMAGE: ghcr.io/progamesigner/syn
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-    - name: Require a private package
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        if gh api users/progamesigner/packages/container/syn > "$RUNNER_TEMP/package.json" 2> "$RUNNER_TEMP/package-error"; then
-          jq -e '.visibility == "private"' "$RUNNER_TEMP/package.json"
-        else
-          grep -q 'HTTP 404' "$RUNNER_TEMP/package-error"
-        fi
     - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
     - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -45,35 +32,30 @@ jobs:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    - id: commit
-      run: echo "tag=$IMAGE:sha-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
-    - name: Preserve an existing commit image
-      id: existing
-      env:
-        SOURCE: ${{ steps.commit.outputs.tag }}
+    - id: version
       run: |
-        if docker buildx imagetools inspect "$SOURCE" > /dev/null 2> "$RUNNER_TEMP/image-error"; then
-          docker buildx imagetools inspect "$SOURCE" --format '{{json .Image}}' > "$RUNNER_TEMP/image.json"
-          jq -e --arg sha "$GITHUB_SHA" 'length > 0 and all(.[]; .config.Labels["org.opencontainers.image.revision"] == $sha)' "$RUNNER_TEMP/image.json"
-          echo 'exists=true' >> "$GITHUB_OUTPUT"
-        else
-          grep -q 'not found' "$RUNNER_TEMP/image-error"
-        fi
+        version=$(cat VERSION)
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      with:
+        images: ghcr.io/${{ github.repository }}
+        labels: |
+          org.opencontainers.image.authors=Yang Sheng Han <progamesigner@gmail.com>
+          org.opencontainers.image.description=Short-lived Kubernetes credentials with operator approval through Telegram
+          org.opencontainers.image.url=https://github.com/${{ github.repository }}
+          org.opencontainers.image.vendor=progamesigner
+          org.opencontainers.image.version=${{ steps.version.outputs.version }}
+        flavor: latest=false
+        tags: type=sha
     - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      if: steps.existing.outputs.exists != 'true'
       with:
         context: .
         platforms: linux/amd64,linux/arm64
         push: true
         provenance: mode=max
         sbom: true
-        tags: ${{ steps.commit.outputs.tag }}
-        labels: |
-          org.opencontainers.image.source=https://github.com/progamesigner/syn
-          org.opencontainers.image.revision=${{ github.sha }}
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
-    - name: Confirm package visibility
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: gh api users/progamesigner/packages/container/syn --jq '.visibility == "private"' | grep -qx true

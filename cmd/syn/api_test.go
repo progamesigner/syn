@@ -34,7 +34,7 @@ func (l pipeListener) Accept() (net.Conn, error) {
 func (l pipeListener) Close() error   { l.once.Do(func() { close(l.closed) }); return nil }
 func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443} }
 
-// lossyConn drops everything in both directions once lost is set. While stalled, it only delays replies.
+// lossyConn drops everything in both directions once lost is set, and delays replies while stalled.
 type lossyConn struct {
 	net.Conn
 	lost, stalled atomic.Bool

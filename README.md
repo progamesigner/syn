@@ -14,16 +14,6 @@ go test -race ./...
 
 The tests use a fake Telegram API and never contact the real one. With kubectl on PATH the suite also launches the compiled plugin through kubectl for both roles.
 
-Checks also build the container for `linux/amd64` and `linux/arm64`. They start each image as UID 65532 with a read-only root, no capabilities and no network access, then check HTTPS authentication using disposable fixtures. To run this check locally with Docker, build the image and run `bash scripts/check-image.sh syn:test`.
-
-## Publish the image
-
-A push to `main` runs Checks before publishing the private image `ghcr.io/progamesigner/syn:sha-<first-seven-commit-characters>`. Pushes to other branches run Checks without publishing. Existing commit images are preserved, and their full revision label must match the commit.
-
-A `vX.Y.Z` tag, including a prerelease such as `v0.1.0-rc.1`, promotes that commit's existing image to `X.Y.Z` without rebuilding. Release requires the tagged commit to belong to `main` and have a successful main Publish run. It verifies the full revision label and the promoted digest, and refuses to replace a version with a different image. No `latest` or abbreviated version tags are published.
-
-Wait for the exact main commit's Publish run to pass before creating a signed version tag. The workflows do not create a GitHub Release or deploy the service. Syn has no runtime version declaration; the Git tag and image digest identify the release.
-
 ## Access policy
 
 | Role | Requested lifetime | Approval |
@@ -43,7 +33,9 @@ Approval covers one issuance. Anyone holding the resulting bearer token can use 
 
 ## Run the server
 
-Run `syn serve` inside the cluster. It listens on HTTPS port 8443. Mount the server's service account at the standard Kubernetes path. Give it only the ability to create `serviceaccounts/token` requests for the two target accounts. Provision the `user` and `operator` service accounts and their RBAC separately. Verify effective access before rollout, including that neither account can change Syn or mint credentials.
+Run `syn serve` inside the cluster. The container image is `ghcr.io/progamesigner/syn`, for linux/amd64 and linux/arm64, and runs that command by default. A stable release such as `v0.1.0` is tagged `0.1.0`, `0.1` and `latest`. From version 1 on there is also a tag for the major version. A prerelease gets only its full version. Pin the full version when you deploy.
+
+The server listens on HTTPS port 8443. Mount the server's service account at the standard Kubernetes path. Give it only the ability to create `serviceaccounts/token` requests for the two target accounts. Provision the `user` and `operator` service accounts and their RBAC separately. Verify effective access before rollout, including that neither account can change Syn or mint credentials.
 
 | Variable | Value |
 | --- | --- |
@@ -64,7 +56,9 @@ Anyone with the bot token can read and answer the bot's updates, so protect it l
 
 ## Configure kubectl
 
-Install the binary on PATH and set `SYN_URL` to the HTTPS address of Syn and `SYN_CLIENT_KEY_FILE` to the local key file. Set `SYN_CA_FILE` if Syn uses a private CA. Keep the workstation key readable only by its owner.
+Download the binary for the workstation from [GitHub Releases](https://github.com/progamesigner/syn/releases). The files are named `syn_<version>_<os>_<arch>`, with `SHA256SUMS` beside them. Rename yours to `syn`, run `chmod +x syn` and put it on PATH. `syn version` prints the version, or `dev` for a binary built with plain `go build`.
+
+Set `SYN_URL` to the HTTPS address of Syn and `SYN_CLIENT_KEY_FILE` to the local key file. Set `SYN_CA_FILE` if Syn uses a private CA. Keep the workstation key readable only by its owner.
 
 Merge the following entries into your kubeconfig. Replace `my-cluster` with the existing cluster entry. Keep the ordinary context selected and choose the operator context explicitly when needed.
 

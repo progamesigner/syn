@@ -2,7 +2,8 @@ name: Release
 
 on:
   push:
-    tags: [v*]
+    tags:
+    - v*
 
 concurrency:
   group: ${{ github.workflow }}-releases
@@ -17,37 +18,67 @@ jobs:
       actions: read
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
-        persist-credentials: false
+    - run: |
+        [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+    - run: '[[ "$GITHUB_REF_NAME" == "v$(cat VERSION)" ]]'
     - name: Verify the tag and successful main publish
       env:
+        GH_REPO: ${{ github.repository }}
         GH_TOKEN: ${{ github.token }}
       run: |
-        [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
         git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-        current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+        current=$(git ls-remote origin "$GITHUB_REF" "$GITHUB_REF^{}" | tail -1 | cut -f1)
         [[ $current == "$GITHUB_SHA" ]]
         endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/publish.yaml/runs"
-        gh api "$endpoint?branch=main&event=push&head_sha=$GITHUB_SHA&status=success" > "$RUNNER_TEMP/runs.json"
-        jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success")' "$RUNNER_TEMP/runs.json"
+        gh api "$endpoint?branch=main&event=push&head_sha=$GITHUB_SHA&status=success" --jq '.total_count > 0' | grep -qx true
 
-  promote:
+  build:
     needs: verify
     permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+        - linux/amd64
+        - linux/arm64
+    env:
+      CGO_ENABLED: 0
+      TAG: ${{ github.ref_name }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: go.mod
+        cache: false
+    - id: target
+      run: |
+        echo "GOOS=${TARGET%/*}" >> "$GITHUB_ENV"
+        echo "GOARCH=${TARGET#*/}" >> "$GITHUB_ENV"
+        echo "name=${TARGET%/*}-${TARGET#*/}" >> "$GITHUB_OUTPUT"
+      env:
+        TARGET: ${{ matrix.target }}
+    - run: go build -trimpath -ldflags "-s -w -X main.version=v$(cat VERSION)" -o "dist/syn_${TAG}_${GOOS}_${GOARCH}$(go env GOEXE)" ./cmd/syn
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        overwrite: true
+        name: syn-${{ steps.target.outputs.name }}
+        path: dist/*
+        if-no-files-found: error
+
+  promote:
+    needs:
+    - verify
+    - build
+    permissions:
+      contents: read
       packages: write
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      IMAGE: ghcr.io/progamesigner/syn
     steps:
-    - name: Require a private package
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: gh api users/progamesigner/packages/container/syn --jq '.visibility == "private"' | grep -qx true
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
     - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
       with:
@@ -55,19 +86,62 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     - name: Promote the published digest
+      env:
+        IMAGE: ghcr.io/${{ github.repository }}
       run: |
-        source="$IMAGE:sha-${GITHUB_SHA:0:7}"
+        image=${IMAGE,,}
+        source="$image:sha-${GITHUB_SHA:0:7}"
         digest=$(docker buildx imagetools inspect "$source" --format '{{.Manifest.Digest}}')
         [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-        source="$IMAGE@$digest"
+        source="$image@$digest"
         docker buildx imagetools inspect "$source" --format '{{json .Image}}' > "$RUNNER_TEMP/image.json"
         jq -e --arg sha "$GITHUB_SHA" 'length > 0 and all(.[]; .config.Labels["org.opencontainers.image.revision"] == $sha)' "$RUNNER_TEMP/image.json"
-        target="$IMAGE:${GITHUB_REF_NAME#v}"
-        if docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}' > "$RUNNER_TEMP/existing-digest" 2> "$RUNNER_TEMP/image-error"; then
-          [[ $(cat "$RUNNER_TEMP/existing-digest") == "$digest" ]]
-        else
-          grep -q 'not found' "$RUNNER_TEMP/image-error"
-          docker buildx imagetools create --prefer-index=false "--tag=$target" "$source"
+        version=${GITHUB_REF_NAME#v}
+        tags=("--tag=$image:$version")
+        if [[ $version != *-* ]]; then
+          major=${version%%.*}
+          tags+=("--tag=$image:${version%.*}" "--tag=$image:latest")
+          if [[ $major != 0 ]]; then tags+=("--tag=$image:$major"); fi
         fi
-        promoted=$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')
-        [[ $promoted == "$digest" ]]
+        docker buildx imagetools create --prefer-index=false "${tags[@]}" "$source"
+        for tag in "${tags[@]}"; do
+          promoted=$(docker buildx imagetools inspect "${tag#--tag=}" --format '{{.Manifest.Digest}}')
+          [[ $promoted == "$digest" ]]
+        done
+
+  release:
+    needs:
+    - build
+    - promote
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: syn-*
+        path: dist
+        merge-multiple: true
+    - run: |
+        cd dist
+        files=(syn_*)
+        test "${#files[@]}" -eq 2
+        sha256sum "${files[@]}" > SHA256SUMS
+    - name: Publish the release
+      run: |
+        tag=$GITHUB_REF_NAME
+        prerelease=false
+        if [[ $tag == *-* ]]; then prerelease=true; fi
+        if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+          [[ $draft == true ]] || exit 0
+        else
+          gh release create "$tag" --verify-tag --draft --title "$tag" --generate-notes
+        fi
+        gh release upload "$tag" dist/* --clobber
+        latest=false
+        if [[ $prerelease == false ]]; then latest=true; fi
+        gh release edit "$tag" --draft=false --prerelease="$prerelease" --latest="$latest"
