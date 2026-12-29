@@ -91,3 +91,7 @@ kubectl --context operator auth can-i create pods/exec
 ```
 
 Run the credential command through kubectl. Its standard output contains a live token.
+
+## License
+
+Third-party licenses are included in `/licenses` in container images and in the separate release license archive.
