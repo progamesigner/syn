@@ -25,9 +25,9 @@ Each request targets one cluster and one namespace configured on the server. The
 
 For each operator request the plugin prints a random confirmation code to stderr. Press Approve only on the card that shows the same code.
 
-A server allows one pending operator approval and rejects other operator requests with HTTP 429 until it ends. It also rejects them for at least 10 seconds after it tries to send a card, even if that approval has already ended.
+Syn uses a Kubernetes Lease to allow one pending operator approval across all replicas. Other operator requests get HTTP 429 until the approval ends and at least 10 seconds have passed since the send attempt finished. If the holder crashes, the Lease expires within 155 seconds.
 
-Syn keeps the pending approval in memory. A card stops working once it is answered, two minutes pass, the client disconnects or Syn restarts. Syn then edits the message to show the outcome and remove the buttons. If that edit fails, Syn restarts first or Telegram takes more than 10 seconds to confirm a new card, the old buttons stay visible but do nothing. The limits are per server process, so run a single replica.
+The replica handling the HTTP request keeps the pending approval in memory. A card stops working once it is answered, two minutes pass, the client disconnects or Syn restarts. Syn then edits the message to show the outcome and remove the buttons. If that edit fails, Syn restarts first or Telegram takes more than 10 seconds to confirm a new card, the old buttons stay visible but do nothing.
 
 Approval covers one issuance. Anyone holding the resulting bearer token can use its permissions until expiry. Syn keeps no disk cache. A separate kubectl process may need another approval even if the previous token has time left.
 
@@ -35,7 +35,11 @@ Approval covers one issuance. Anyone holding the resulting bearer token can use 
 
 Run `syn serve` inside the cluster. The container image is `ghcr.io/progamesigner/syn`, for linux/amd64 and linux/arm64, and runs that command by default. A stable release such as `v0.1.0` is tagged `0.1.0`, `0.1` and `latest`. From version 1 on there is also a tag for the major version. A prerelease gets only its full version. Pin the full version when you deploy.
 
-The server listens on HTTPS port 8443. Mount the server's service account at the standard Kubernetes path. Give it only the ability to create `serviceaccounts/token` requests for the two target accounts. Provision the `user` and `operator` service accounts and their RBAC separately. Verify effective access before rollout, including that neither account can change Syn or mint credentials.
+The server listens on HTTPS port 8443. Mount the server's service account at the standard Kubernetes path. Grant it `create` on `serviceaccounts/token` for the two target accounts. Provision the `user` and `operator` service accounts and their RBAC separately. Verify effective access before rollout, including that neither account can change Syn or mint credentials.
+
+Create a `coordination.k8s.io/v1` Lease named `syn` in the server Pod's namespace. Grant the server service account `get` and `update` on `leases` in the `coordination.k8s.io` API group, limited to `resourceNames: ["syn"]`. Syn reads the namespace from the service account mount.
+
+You can run multiple replicas and use rolling updates. Keep node clocks synchronized and use the same Lease for all replicas polling the bot. Set `terminationGracePeriodSeconds` to at least 170. On SIGTERM or SIGINT, Syn stops accepting connections and waits up to 160 seconds for requests to finish.
 
 | Variable | Value |
 | --- | --- |
