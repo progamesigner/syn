@@ -124,7 +124,7 @@ func newBroker(env func(string) string, k api, podNamespace string) (*broker, er
 	t.client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
 	channel := telegram{url: t.url, token: token, chat: chat, user: user, client: t.client}
 	return &broker{clientKey: key, issuer: kubernetes{k, accounts}, approval: &approvals{
-		lease:    lease{k, "/apis/coordination.k8s.io/v1/namespaces/" + podNamespace + "/leases/syn"},
+		lease:    lease{k, "/apis/coordination.k8s.io/v1/namespaces/" + podNamespace + "/leases/" + cmp.Or(env("SYN_LEASE_NAME"), "syn-approval")},
 		notifier: channel, verifier: channel, cluster: env("SYN_CLUSTER"), namespace: target,
 	}}, nil
 }

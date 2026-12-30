@@ -133,6 +133,10 @@ func TestConfiguration(t *testing.T) {
 	if b.issuer.(kubernetes).namespace != "default" || b.approval.namespace != "default" {
 		t.Error("wrong default namespaces")
 	}
+	b = configured(t, api{}, map[string]string{"SYN_LEASE_NAME": "other"})
+	if b.approval.lease.path != "/apis/coordination.k8s.io/v1/namespaces/syn-system/leases/other" {
+		t.Error("wrong Lease")
+	}
 	for name, change := range map[string]map[string]string{
 		"no cluster":            {"SYN_CLUSTER": ""},
 		"no chat":               {"TELEGRAM_CHAT_ID": ""},

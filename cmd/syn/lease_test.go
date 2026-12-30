@@ -35,7 +35,7 @@ func TestRollingUpdate(t *testing.T) {
 	})
 }
 
-const leasePath = "/apis/coordination.k8s.io/v1/namespaces/syn-system/leases/syn"
+const leasePath = "/apis/coordination.k8s.io/v1/namespaces/syn-system/leases/syn-approval"
 
 type fakeLease struct {
 	sync.Mutex
@@ -72,7 +72,7 @@ func (l *fakeLease) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"name": "syn", "resourceVersion": strconv.Itoa(l.version)}, "spec": l.spec})
+	json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]string{"name": "syn-approval", "resourceVersion": strconv.Itoa(l.version)}, "spec": l.spec})
 	if l.barrier != nil && r.Method == "GET" {
 		l.Unlock()
 		<-l.barrier

@@ -37,7 +37,7 @@ Run `syn serve` inside the cluster. The container image is `ghcr.io/progamesigne
 
 The server listens on HTTPS port 8443. Mount the server's service account at the standard Kubernetes path. Grant it `create` on `serviceaccounts/token` for the two target accounts. Provision the `user` and `operator` service accounts and their RBAC separately. Verify effective access before rollout, including that neither account can change Syn or mint credentials.
 
-Create a `coordination.k8s.io/v1` Lease named `syn` in the server Pod's namespace. Grant the server service account `get` and `update` on `leases` in the `coordination.k8s.io` API group, limited to `resourceNames: ["syn"]`. Syn reads the namespace from the service account mount.
+Create a `coordination.k8s.io/v1` Lease named `syn-approval` in the server Pod's namespace. Grant the server service account `get` and `update` on `leases` in the `coordination.k8s.io` API group, limited to `resourceNames: ["syn-approval"]`. Syn reads the namespace from the service account mount.
 
 You can run multiple replicas and use rolling updates. Keep node clocks synchronized and use the same Lease for all replicas polling the bot. Set `terminationGracePeriodSeconds` to at least 170. On SIGTERM or SIGINT, Syn stops accepting connections and waits up to 160 seconds for requests to finish.
 
@@ -46,6 +46,7 @@ You can run multiple replicas and use rolling updates. Keep node clocks synchron
 | SYN_CLUSTER | Cluster name to show in the approval |
 | SYN_ACCOUNT_NAMESPACE | Namespace that holds the two service accounts, defaults to `default` |
 | SYN_TARGET_NAMESPACE | Namespace the credentials are for, shown in the approval, defaults to `default` |
+| SYN_LEASE_NAME | Name of the Lease shared by all replicas that use the same bot, defaults to `syn-approval` |
 | SYN_CLIENT_KEY_FILE | Path to a random shared workstation key of at least 32 bytes |
 | SYN_TLS_CERT_FILE, SYN_TLS_KEY_FILE | Server certificate chain and private key paths |
 | TELEGRAM_TOKEN_FILE | Path to the bot token |
