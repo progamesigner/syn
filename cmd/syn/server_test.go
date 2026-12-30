@@ -39,7 +39,12 @@ func TestCredentialFlow(t *testing.T) {
 					role, seconds = "user", 3600
 				}
 				var issued atomic.Int32
+				var lock fakeLease
 				k := memoryAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == leasePath {
+						lock.ServeHTTP(w, r)
+						return
+					}
 					issued.Add(1)
 					if r.URL.Path != "/api/v1/namespaces/accounts/serviceaccounts/"+role+"/token" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer test-key" {
 						t.Error("wrong TokenRequest target")
@@ -110,7 +115,7 @@ func configured(t *testing.T, k api, change map[string]string) *broker {
 	t.Helper()
 	env := settings(t)
 	maps.Copy(env, change)
-	b, err := newBroker(func(k string) string { return env[k] }, k)
+	b, err := newBroker(func(k string) string { return env[k] }, k, "syn-system")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +148,7 @@ func TestConfiguration(t *testing.T) {
 	} {
 		env := settings(t)
 		maps.Copy(env, change)
-		if _, err := newBroker(func(k string) string { return env[k] }, api{}); err == nil || strings.Contains(err.Error(), "synthetic-token") {
+		if _, err := newBroker(func(k string) string { return env[k] }, api{}, "syn-system"); err == nil || strings.Contains(err.Error(), "synthetic-token") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

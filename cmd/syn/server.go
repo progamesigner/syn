@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const requestTimeout = 140 * time.Second
+
 type credential struct {
 	Token      string    `json:"token"`
 	Expiration time.Time `json:"expirationTimestamp"`
@@ -47,7 +49,7 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "operator requires a confirmation code", 400)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 140*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
 	id := newID()
 	ttl := time.Hour

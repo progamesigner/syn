@@ -127,7 +127,12 @@ func TestCredentialSurvivesStalls(t *testing.T) {
 					t.Fatal(err)
 				}
 				var requests int
+				var lock fakeLease
 				kc := overPipes(t, k.client, func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == leasePath {
+						lock.ServeHTTP(w, r)
+						return
+					}
 					requests++
 					if r.URL.Path != "/api/v1/namespaces/accounts/serviceaccounts/operator/token" {
 						t.Error("wrong TokenRequest target")

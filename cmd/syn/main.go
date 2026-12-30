@@ -50,7 +50,11 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	handler, err := newBroker(env, k)
+	podNamespace, err := readKey(saDir + "namespace")
+	if err != nil {
+		return err
+	}
+	handler, err := newBroker(env, k, podNamespace)
 	if err != nil {
 		return err
 	}
@@ -59,7 +63,7 @@ func run(args []string, out io.Writer) error {
 	return server.ListenAndServeTLS(env("SYN_TLS_CERT_FILE"), env("SYN_TLS_KEY_FILE"))
 }
 
-func newBroker(env func(string) string, k api) (*broker, error) {
+func newBroker(env func(string) string, k api, podNamespace string) (*broker, error) {
 	for _, k := range []string{"SYN_CLUSTER", "SYN_CLIENT_KEY_FILE", "TELEGRAM_TOKEN_FILE", "TELEGRAM_CHAT_ID", "TELEGRAM_USER_ID"} {
 		if env(k) == "" {
 			return nil, fmt.Errorf("missing %s", k)
@@ -103,6 +107,7 @@ func newBroker(env func(string) string, k api) (*broker, error) {
 	t.client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
 	channel := telegram{url: t.url, token: token, chat: chat, user: user, client: t.client}
 	return &broker{clientKey: key, issuer: kubernetes{k, accounts}, approval: &approvals{
+		lease:    lease{k, "/apis/coordination.k8s.io/v1/namespaces/" + podNamespace + "/leases/syn"},
 		notifier: channel, verifier: channel, cluster: env("SYN_CLUSTER"), namespace: target,
 	}}, nil
 }

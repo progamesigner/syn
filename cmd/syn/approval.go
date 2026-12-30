@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"regexp"
-	"sync"
 	"time"
 )
 
@@ -54,34 +53,20 @@ type approvals struct {
 	notifier           notifier
 	verifier           verifier
 	cluster, namespace string
-
-	mu   sync.Mutex
-	busy bool
-	next time.Time // no new card before this
-}
-
-func (a *approvals) acquire() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.busy || time.Now().Before(a.next) {
-		return false
-	}
-	a.busy = true
-	return true
-}
-
-func (a *approvals) release(next time.Time) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.busy, a.next = false, next
+	lease              lease
 }
 
 func (a *approvals) authorize(parent context.Context, id, code string, ttl time.Duration) error {
-	if !a.acquire() {
-		return errBusy
+	held, err := a.lease.acquire(parent, id)
+	if err != nil {
+		return err
 	}
-	var next time.Time
-	defer func() { a.release(next) }()
+	var sent time.Time
+	defer func() {
+		if err := a.lease.release(parent, held, sent); err != nil {
+			log.Printf("request=%s lease_release=failed error=%q", id, err)
+		}
+	}()
 	if parent.Err() != nil {
 		return errDenied
 	}
@@ -93,7 +78,7 @@ func (a *approvals) authorize(parent context.Context, id, code string, ttl time.
 	sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(parent), sendTimeout)
 	defer cancelSend()
 	message, err := a.notifier.notify(sendCtx, c)
-	next = time.Now().Add(cardCooldown)
+	sent = time.Now()
 	if err != nil {
 		return err
 	}

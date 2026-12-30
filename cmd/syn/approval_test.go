@@ -29,12 +29,15 @@ func (f *fakeBackend) issue(_ context.Context, role string, ttl time.Duration) (
 func testBroker(t *testing.T) (*broker, *fakeTelegram, *atomic.Int32) {
 	t.Helper()
 	f, k := newFakeTelegram(t), new(fakeBackend)
-	return brokerFor(f, k), f, &k.issued
+	return brokerFor(f, k, new(fakeLease)), f, &k.issued
 }
 
-func brokerFor(f *fakeTelegram, k *fakeBackend) *broker {
+func brokerFor(f *fakeTelegram, k *fakeBackend, lock *fakeLease) *broker {
 	ch := f.channel()
-	return &broker{clientKey: "test-key", issuer: k, approval: &approvals{notifier: ch, verifier: ch, cluster: "dev", namespace: "workloads"}}
+	return &broker{clientKey: "test-key", issuer: k, approval: &approvals{
+		lease:    lease{memoryAPI(f.t, lock), leasePath},
+		notifier: ch, verifier: ch, cluster: "dev", namespace: "workloads",
+	}}
 }
 
 const operatorBody = `{"role":"operator","code":"ABC-234"}`
@@ -152,11 +155,13 @@ func TestOldButtonAfterRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f, k := newFakeTelegram(t), new(fakeBackend)
 		f.status["editMessageText"] = 500 // the old card keeps its buttons
-		stop, done := start(t, brokerFor(f, k))
+		lock := new(fakeLease)
+		stop, done := start(t, brokerFor(f, k, lock))
 		stop()
 		<-done
 		f.approve(0)
-		b := brokerFor(f, k)
+		time.Sleep(cardCooldown)
+		b := brokerFor(f, k, lock)
 		_, done = start(t, b)
 		f.approve(0)
 		synctest.Wait()
@@ -249,11 +254,13 @@ func TestCooldown(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				b, f, _ := testBroker(t)
+				f, lock := newFakeTelegram(t), new(fakeLease)
+				b := brokerFor(f, new(fakeBackend), lock)
 				stop, done := start(t, b)
 				time.Sleep(cardCooldown / 2)
 				end(f, stop)
 				<-done
+				b = brokerFor(f, new(fakeBackend), lock)
 				time.Sleep(cardCooldown/2 - time.Nanosecond)
 				if got := send(t.Context(), b, operatorBody); got != 429 || f.sent() != 1 {
 					t.Fatalf("no cooldown: %d with %d cards", got, f.sent())
@@ -401,10 +408,10 @@ func (l lateChannel) verify(ctx context.Context, _ card, _ int64) (bool, error) 
 func TestLateApprovalIsRefused(t *testing.T) {
 	for err, want := range map[error]int{nil: 403, errors.New("offline"): 502} {
 		synctest.Test(t, func(t *testing.T) {
-			k := new(fakeBackend)
-			b := &broker{clientKey: "test-key", issuer: k, approval: &approvals{notifier: lateChannel{}, verifier: lateChannel{err}}}
-			if got := send(t.Context(), b, operatorBody); got != want || k.issued.Load() != 0 {
-				t.Fatalf("status %d issued %d", got, k.issued.Load())
+			b, _, issued := testBroker(t)
+			b.approval.notifier, b.approval.verifier = lateChannel{}, lateChannel{err}
+			if got := send(t.Context(), b, operatorBody); got != want || issued.Load() != 0 {
+				t.Fatalf("status %d issued %d", got, issued.Load())
 			}
 		})
 	}
