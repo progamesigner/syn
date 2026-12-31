@@ -33,6 +33,7 @@ type requestTable struct {
 	CardClosed  postgres.ColumnBool
 	Name        postgres.ColumnString
 	Program     postgres.ColumnString
+	Target      postgres.ColumnString
 
 	AllColumns     postgres.ColumnList
 	MutableColumns postgres.ColumnList
@@ -90,8 +91,9 @@ func newRequestTableImpl(schemaName, tableName, alias string) requestTable {
 		CardClosedColumn  = postgres.BoolColumn("card_closed")
 		NameColumn        = postgres.StringColumn("name")
 		ProgramColumn     = postgres.StringColumn("program")
-		allColumns        = postgres.ColumnList{IDColumn, TenantColumn, MachineIDColumn, MachineNameColumn, ItemColumn, CodeColumn, StatusColumn, CreatedAtColumn, ExpiresAtColumn, DecidedByColumn, DecidedAtColumn, IssuedAtColumn, MessageIDColumn, CardClosedColumn, NameColumn, ProgramColumn}
-		mutableColumns    = postgres.ColumnList{TenantColumn, MachineIDColumn, MachineNameColumn, ItemColumn, CodeColumn, StatusColumn, CreatedAtColumn, ExpiresAtColumn, DecidedByColumn, DecidedAtColumn, IssuedAtColumn, MessageIDColumn, CardClosedColumn, NameColumn, ProgramColumn}
+		TargetColumn      = postgres.StringColumn("target")
+		allColumns        = postgres.ColumnList{IDColumn, TenantColumn, MachineIDColumn, MachineNameColumn, ItemColumn, CodeColumn, StatusColumn, CreatedAtColumn, ExpiresAtColumn, DecidedByColumn, DecidedAtColumn, IssuedAtColumn, MessageIDColumn, CardClosedColumn, NameColumn, ProgramColumn, TargetColumn}
+		mutableColumns    = postgres.ColumnList{TenantColumn, MachineIDColumn, MachineNameColumn, ItemColumn, CodeColumn, StatusColumn, CreatedAtColumn, ExpiresAtColumn, DecidedByColumn, DecidedAtColumn, IssuedAtColumn, MessageIDColumn, CardClosedColumn, NameColumn, ProgramColumn, TargetColumn}
 		defaultColumns    = postgres.ColumnList{CreatedAtColumn, CardClosedColumn}
 	)
 
@@ -115,6 +117,7 @@ func newRequestTableImpl(schemaName, tableName, alias string) requestTable {
 		CardClosed:  CardClosedColumn,
 		Name:        NameColumn,
 		Program:     ProgramColumn,
+		Target:      TargetColumn,
 
 		AllColumns:     allColumns,
 		MutableColumns: mutableColumns,

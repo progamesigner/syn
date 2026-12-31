@@ -29,4 +29,5 @@ type Request struct {
 	CardClosed  bool
 	Name        *string
 	Program     *string
+	Target      *string
 }
