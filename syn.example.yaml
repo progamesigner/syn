@@ -1,3 +1,4 @@
+version: 1
 # ${VAR} in a value is replaced from the environment. Keep secrets there, not in this file.
 url: https://syn.example.org
 issuer: https://auth.example.org
@@ -10,8 +11,8 @@ tls:
 telegram:
   token_file: /run/secrets/syn-telegram/token
   # The chat that receives cards and the only user who can answer.
-  chat_id: -1001234567890
-  user_id: 4242
+  chat_id: ${TELEGRAM_CHAT_ID}
+  user_id: ${TELEGRAM_USER_ID}
 sealing:
   # Names the key pair in sealed files. The private key is 32 bytes as base64url without padding.
   kid: "2026"

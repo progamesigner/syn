@@ -119,6 +119,7 @@ Run the credential command through kubectl. Its standard output contains a live 
 Enroll the machine as described above. Then write a YAML file and set `SYN_CONFIG_FILE` to its path. There is no default path, because the file names a command to run.
 
 ```yaml
+version: 1
 url: https://syn.example.org
 # ca_file: /path/to/ca.pem
 public_key: <Syn's public key>

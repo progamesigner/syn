@@ -3,16 +3,19 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 
 	"go.yaml.in/yaml/v3"
 )
 
 type Server struct {
+	Version     string `yaml:"version"`
 	URL         string `yaml:"url"`
 	Issuer      string `yaml:"issuer"`
 	PrivateKey  string `yaml:"private_key"`
@@ -44,6 +47,7 @@ type Target struct {
 }
 
 type Workstation struct {
+	Version   string   `yaml:"version"`
 	URL       string   `yaml:"url"`
 	CAFile    string   `yaml:"ca_file"`
 	PublicKey string   `yaml:"public_key"`
@@ -105,6 +109,9 @@ func load[T any](path string) (c T, err error) {
 	}
 	var doc yaml.Node
 	if err = yaml.Unmarshal(data, &doc); err == nil {
+		err = checkVersion(&doc)
+	}
+	if err == nil {
 		err = expand(&doc)
 	}
 	if err != nil {
@@ -119,6 +126,17 @@ func load[T any](path string) (c T, err error) {
 		return c, fmt.Errorf("%s: %w", path, err)
 	}
 	return c, nil
+}
+
+func checkVersion(doc *yaml.Node) error {
+	var head struct{ Version string }
+	if err := doc.Decode(&head); err != nil {
+		return err
+	}
+	if head.Version != "1" {
+		return fmt.Errorf("unsupported config version %s; expected 1", cmp.Or(head.Version, "(none)"))
+	}
+	return nil
 }
 
 var reference = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -144,5 +162,9 @@ func expand(n *yaml.Node) error {
 		}
 		return value
 	})
+	// A string field still gets the exact text, because only a canonical number changes its tag.
+	if i, err := strconv.ParseInt(n.Value, 10, 64); err == nil && n.Style == 0 && strconv.FormatInt(i, 10) == n.Value {
+		n.Tag = "!!int"
+	}
 	return missing
 }

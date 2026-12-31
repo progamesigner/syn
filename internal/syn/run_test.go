@@ -97,7 +97,7 @@ func TestRunCommand(t *testing.T) {
 	}
 	write("lofn", "#!/bin/sh\necho access-a\n", 0700)
 	ca := write("ca.pem", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})), 0600)
-	file := write("syn.yaml", fmt.Sprintf("url: %s\nca_file: %s\npublic_key: %s\nkid: test\ntenant: tenant\nfetch: [/bin/sh, -c, '/bin/cat \"$0/$1\"', %s]\n",
+	file := write("syn.yaml", fmt.Sprintf("version: 1\nurl: %s\nca_file: %s\npublic_key: %s\nkid: test\ntenant: tenant\nfetch: [/bin/sh, -c, '/bin/cat \"$0/$1\"', %s]\n",
 		server.URL, ca, sealed.EncodePublicKey(f.a.key.PublicKey()), dir), 0600)
 	command := func(in string, args ...string) (string, string, error) {
 		cmd := exec.CommandContext(t.Context(), bin, args...)
