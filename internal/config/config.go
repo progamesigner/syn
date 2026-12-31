@@ -33,7 +33,17 @@ type Server struct {
 		KID        string `yaml:"kid"`
 		PrivateKey string `yaml:"private_key"`
 	} `yaml:"sealing"`
-	Targets []Target `yaml:"targets"`
+	TokenIssuer string   `yaml:"token_issuer"`
+	Tenants     []Tenant `yaml:"tenants"`
+	Targets     []Target `yaml:"targets"`
+}
+
+// Tenant has its own approver and token issuer.
+type Tenant struct {
+	ID          string   `yaml:"id"`
+	ChatID      int64    `yaml:"chat_id"`
+	UserID      int64    `yaml:"user_id"`
+	SigningKeys []string `yaml:"signing_keys"`
 }
 
 // Target is a system that Syn issues credentials for.
@@ -41,6 +51,7 @@ type Target struct {
 	Tenant           string   `yaml:"tenant"`
 	Kind             string   `yaml:"kind"`
 	Name             string   `yaml:"name"`
+	Credential       string   `yaml:"credential"`
 	AccountNamespace string   `yaml:"account_namespace"`
 	Namespace        string   `yaml:"namespace"`
 	Roles            []string `yaml:"roles"`
@@ -72,24 +83,53 @@ func LoadServer(path string) (Server, error) {
 			return c, fmt.Errorf("%s: missing %s", path, name)
 		}
 	}
-	if c.Telegram.ChatID == 0 || c.Telegram.UserID <= 0 {
-		return c, fmt.Errorf("%s: invalid telegram.chat_id or telegram.user_id", path)
-	}
-	if len(c.Targets) != 1 {
-		return c, fmt.Errorf("%s: expected one target", path)
-	}
-	t := &c.Targets[0]
-	for _, ns := range []*string{&t.AccountNamespace, &t.Namespace} {
-		if *ns == "" {
-			*ns = "default"
+	if len(c.Tenants) == 0 {
+		if len(c.Targets) != 1 {
+			return c, fmt.Errorf("%s: expected one target", path)
 		}
-		if !namespaceName.MatchString(*ns) {
-			return c, fmt.Errorf("%s: invalid namespace %q", path, *ns)
+		t := &c.Targets[0]
+		t.Credential = cmp.Or(t.Credential, "service_account")
+		c.Tenants = []Tenant{{ID: t.Tenant, ChatID: c.Telegram.ChatID, UserID: c.Telegram.UserID}}
+	} else if c.Telegram.ChatID != 0 || c.Telegram.UserID != 0 {
+		return c, fmt.Errorf("%s: with tenants, set chat_id and user_id there", path)
+	}
+	tenants := map[string]Tenant{}
+	for _, t := range c.Tenants {
+		if t.ChatID == 0 || t.UserID <= 0 {
+			return c, fmt.Errorf("%s: invalid chat_id or user_id", path)
+		}
+		tenants[t.ID] = t
+	}
+	accounts := 0
+	for i := range c.Targets {
+		t := &c.Targets[i]
+		for _, ns := range []*string{&t.AccountNamespace, &t.Namespace} {
+			if *ns == "" {
+				*ns = "default"
+			}
+			if !namespaceName.MatchString(*ns) {
+				return c, fmt.Errorf("%s: invalid namespace %q", path, *ns)
+			}
+		}
+		other := func(role string) bool { return role != "user" && role != "operator" }
+		if t.Tenant == "" || t.Kind != "kubernetes" || t.Name == "" || len(t.Roles) == 0 || slices.ContainsFunc(t.Roles, other) {
+			return c, fmt.Errorf("%s: a target needs a tenant, kind kubernetes, a name and roles user or operator", path)
+		}
+		tenant, known := tenants[t.Tenant]
+		switch {
+		case !known:
+			return c, fmt.Errorf("%s: target %s has an unknown tenant", path, t.Name)
+		case t.Credential == "service_account":
+			accounts++
+		case t.Credential != "signed":
+			return c, fmt.Errorf("%s: target %s needs credential service_account or signed", path, t.Name)
+		case c.TokenIssuer == "" || len(tenant.SigningKeys) == 0:
+			return c, fmt.Errorf("%s: target %s needs token_issuer and its tenant's signing_keys", path, t.Name)
 		}
 	}
-	other := func(role string) bool { return role != "user" && role != "operator" }
-	if t.Tenant == "" || t.Kind != "kubernetes" || t.Name == "" || len(t.Roles) == 0 || slices.ContainsFunc(t.Roles, other) {
-		return c, fmt.Errorf("%s: a target needs a tenant, kind kubernetes, a name and roles user or operator", path)
+	// Every tenant would get the same accounts in Syn's own cluster.
+	if accounts > 1 {
+		return c, fmt.Errorf("%s: only one target can use credential service_account", path)
 	}
 	return c, nil
 }
