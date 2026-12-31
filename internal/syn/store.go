@@ -24,6 +24,7 @@ func openStore(dsn string) (*sql.DB, error) {
 		return nil, errors.New("invalid database_url")
 	}
 	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(10)
 	return db, nil
 }
 
