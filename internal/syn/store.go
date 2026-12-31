@@ -4,11 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
+	"os"
+	"time"
 
 	. "github.com/go-jet/jet/v2/postgres"
 	"github.com/go-jet/jet/v2/qrm"
 	"github.com/google/uuid"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/progamesigner/syn/internal/db/syn/public/model"
 	"github.com/progamesigner/syn/internal/db/syn/public/table"
@@ -18,11 +22,42 @@ import (
 // The connection's search_path picks the schema, not the one Jet generated from.
 func init() { table.UseSchema("") }
 
+const silence = 10 * time.Second
+
+// silentConn fails when PostgreSQL stays silent; a long reply keeps it alive.
+type silentConn struct{ net.Conn }
+
+func (c silentConn) Read(b []byte) (int, error) {
+	_ = c.SetReadDeadline(time.Now().Add(silence))
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		_ = c.Close() // pgx may read again, which would start another wait
+	}
+	return n, err
+}
+
+func (c silentConn) Write(b []byte) (int, error) {
+	_ = c.SetWriteDeadline(time.Now().Add(silence))
+	return c.Conn.Write(b)
+}
+
 func openStore(dsn string) (*sql.DB, error) {
-	db, err := sql.Open("pgx", dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, errors.New("invalid database_url")
 	}
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{Timeout: silence}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return silentConn{c}, nil
+	}
+	// A replica that vanishes inside a transaction must not keep its locks; poolers refuse this in the DSN.
+	db := stdlib.OpenDB(*cfg, stdlib.OptionAfterConnect(func(ctx context.Context, c *pgx.Conn) error {
+		_, err := c.Exec(ctx, "SET idle_in_transaction_session_timeout='5s'")
+		return err
+	}))
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(10)
 	return db, nil

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/amacneil/dbmate/v2/pkg/dbmate"
 	_ "github.com/amacneil/dbmate/v2/pkg/driver/postgres"
@@ -97,5 +98,17 @@ func TestMachineLimits(t *testing.T) {
 		if _, _, err := create(ctx, b, m, r); !errors.Is(err, step.want) {
 			t.Fatalf("%s: %v", step.sql, err)
 		}
+	}
+}
+
+func TestSilentDatabaseFails(t *testing.T) {
+	db := testPool(t, testDatabase(t))
+	var idle string
+	if err := db.QueryRow("SHOW idle_in_transaction_session_timeout").Scan(&idle); err != nil || idle != "5s" {
+		t.Fatalf("idle timeout %q: %v", idle, err)
+	}
+	start := time.Now()
+	if _, err := db.Exec("SELECT pg_sleep(15)"); err == nil || time.Since(start) > silence+3*time.Second {
+		t.Fatal("waited past the limit", time.Since(start), err)
 	}
 }
