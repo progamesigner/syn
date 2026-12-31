@@ -2,6 +2,7 @@ package syn
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -10,6 +11,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/progamesigner/syn/internal/config"
 )
 
 func eventually(t *testing.T, check func() bool) {
@@ -127,6 +133,38 @@ func TestLockLoss(t *testing.T) {
 	if f.telegram.sent() != 2 || post(f.b, "access-a", path(a), nil).Code != 403 || post(f.b, "access-b", path(b), nil).Code != 200 {
 		t.Fatal("takeover failed")
 	}
+}
+
+func TestStandbyReplacesDeadConnection(t *testing.T) {
+	var dsn string
+	f := setup(t, func(c *config.Server) { dsn = c.DatabaseURL })
+	settings, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := settings.DialFunc
+	var connected atomic.Pointer[lossyConn]
+	settings.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &lossyConn{Conn: conn}, nil
+	}
+	settings.AfterConnect = func(_ context.Context, c *pgconn.PgConn) error {
+		connected.Store(c.Conn().(*lossyConn))
+		return nil
+	}
+	f.b.db = stdlib.OpenDB(*settings)
+	defer f.b.db.Close()
+	stop := start(t, f.a)
+	eventually(t, func() bool { return f.a.db.Stats().InUse > 0 })
+	start(t, f.b)
+	eventually(t, func() bool { return connected.Load() != nil })
+	connected.Load().lost.Store(true)
+	stop()
+	expect(t, f.a, "access-a", operator(), 200)
+	eventually(t, func() bool { return f.telegram.sent() == 1 })
 }
 
 func TestDeadlinesAndSpentRequest(t *testing.T) {

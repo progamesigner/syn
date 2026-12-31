@@ -59,7 +59,10 @@ func (b *broker) lead(parent context.Context) error {
 	defer conn.Raw(func(any) error { return driver.ErrBadConn })
 	for {
 		var acquired bool
-		if err = conn.QueryRowContext(parent, "SELECT pg_try_advisory_lock(-current_schema()::regnamespace::oid::bigint)").Scan(&acquired); err != nil {
+		try, stop := context.WithTimeout(parent, sendTimeout)
+		err = conn.QueryRowContext(try, "SELECT pg_try_advisory_lock(-current_schema()::regnamespace::oid::bigint)").Scan(&acquired)
+		stop()
+		if err != nil {
 			return err
 		}
 		if acquired {
