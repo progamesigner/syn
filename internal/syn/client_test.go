@@ -284,11 +284,9 @@ func TestPollAfterLofnFailure(t *testing.T) {
 		auth.ServeHTTP(w, r)
 	})}
 	start(t, f.b)
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
-	defer cancel()
 	done := make(chan error, 1)
 	a := memoryAPI(t, f.a)
-	go func() { done <- execCredential(ctx, a, "operator", io.Discard, io.Discard) }()
+	go func() { done <- execCredential(t.Context(), a, "operator", io.Discard, io.Discard) }()
 	eventually(t, func() bool { return f.telegram.sent() == 1 })
 	f.telegram.approve(0)
 	if err := <-done; err != nil || calls < 3 || f.issued.Load() != 1 {

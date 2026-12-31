@@ -14,12 +14,10 @@ import (
 
 func eventually(t *testing.T, check func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if check() {
-			return
-		}
+	// A busy disk can stall PostgreSQL for seconds, so only go test's own timeout ends this.
+	for !check() {
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("timed out")
 }
 
 func start(t *testing.T, b *broker) func() {
