@@ -1,0 +1,92 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func testDatabase(t *testing.T) string {
+	raw := os.Getenv("SYN_TEST_POSTGRES_URL")
+	if raw == "" {
+		t.Skip("set SYN_TEST_POSTGRES_URL for PostgreSQL tests")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(t.Context(), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := "syn_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err = conn.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		defer conn.Close(ctx)
+		if _, err := conn.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func testPool(t *testing.T, dsn string) *pgxpool.Pool {
+	db, err := openStore(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	return db
+}
+
+func TestMachineLimits(t *testing.T) {
+	dsn := testDatabase(t)
+	a, b := testPool(t, dsn), testPool(t, dsn)
+	m := machine{"tenant", "ins_a", "desk"}
+	ctx := t.Context()
+	results := make(chan error, 2)
+	for _, db := range []*pgxpool.Pool{a, b} {
+		go func() {
+			_, _, err := create(ctx, db, m, request{uuid.New(), "operator", "ABC-234"})
+			results <- err
+		}()
+	}
+	first, second := <-results, <-results
+	if first == nil {
+		first, second = second, first
+	}
+	if !errors.Is(first, errLimited) || second != nil {
+		t.Fatalf("concurrent requests: %v, %v", first, second)
+	}
+	r := request{uuid.New(), "operator", "DEF-567"}
+	for _, step := range []struct {
+		sql  string
+		want error
+	}{
+		{"UPDATE request SET status='denied',decided_at=now(),decided_by=1", errLimited},
+		{"UPDATE request SET created_at=now()-interval '11 seconds'", nil},
+		{"UPDATE request SET created_at=now()-interval '11 seconds'", errLimited},
+		{"UPDATE request SET created_at=now()-interval '3 minutes',expires_at=now()-interval '1 minute' WHERE status='pending'", nil},
+	} {
+		if _, err := a.Exec(ctx, step.sql); err != nil {
+			t.Fatal(err)
+		}
+		r.ID = uuid.New()
+		if _, _, err := create(ctx, b, m, r); !errors.Is(err, step.want) {
+			t.Fatalf("%s: %v", step.sql, err)
+		}
+	}
+}
