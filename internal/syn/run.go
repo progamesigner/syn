@@ -24,15 +24,6 @@ type ExitCode int
 
 func (e ExitCode) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 
-// The working directory could belong to anyone, so there is no default path here.
-func loadWorkstation() (config.Workstation, error) {
-	path := os.Getenv("SYN_CONFIG_FILE")
-	if path == "" {
-		return config.Workstation{}, errors.New("missing SYN_CONFIG_FILE")
-	}
-	return config.LoadWorkstation(path)
-}
-
 type workstation struct {
 	config.Workstation
 	api api
@@ -42,7 +33,12 @@ func newWorkstation(name string) (workstation, error) {
 	if !sealed.ValidName(name) {
 		return workstation{}, fmt.Errorf("invalid name %q", name)
 	}
-	c, err := loadWorkstation()
+	// The working directory could belong to anyone, so there is no default path here.
+	path := os.Getenv("SYN_CONFIG_FILE")
+	if path == "" {
+		return workstation{}, errors.New("missing SYN_CONFIG_FILE")
+	}
+	c, err := config.LoadWorkstation(path)
 	if err != nil {
 		return workstation{}, err
 	}

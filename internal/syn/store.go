@@ -147,7 +147,6 @@ func value(s *string) string {
 	return *s
 }
 
-// stored returns the role, target and state of a credential request.
 func stored(ctx context.Context, db *sql.DB, m machine, id uuid.UUID) (item, target, state string, err error) {
 	t := table.Request
 	var r model.Request
