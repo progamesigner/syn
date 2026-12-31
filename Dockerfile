@@ -6,6 +6,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY VERSION ./VERSION
 COPY cmd ./cmd
+COPY internal ./internal
 COPY LICENSE /out/licenses/
 RUN mkdir /out/licenses/go && cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" /out/licenses/go/
 RUN go mod vendor -o /tmp/vendor && cd /tmp/vendor \

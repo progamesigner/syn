@@ -1,4 +1,4 @@
-package main
+package syn
 
 import (
 	"bytes"
@@ -22,7 +22,7 @@ func TestKubectl(t *testing.T) {
 	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "syn")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/syn").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, out)
 	}
 	write := func(name string, b []byte) string {

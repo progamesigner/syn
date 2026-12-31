@@ -4,5 +4,7 @@
 !go.sum
 !cmd
 !cmd/**
+!internal
+!internal/**
 
 !LICENSE
