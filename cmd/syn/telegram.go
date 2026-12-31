@@ -79,7 +79,7 @@ func connectionError(err error) error {
 	if errors.As(err, &n) {
 		return n
 	}
-	return errors.New("Telegram request failed")
+	return errors.New("request failed")
 }
 
 // call never returns an error that contains the URL, because the URL contains the token.

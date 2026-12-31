@@ -260,3 +260,20 @@ func TestLegacyUserOnly(t *testing.T) {
 		t.Error("legacy route")
 	}
 }
+
+func TestFailureLogs(t *testing.T) {
+	logs := captureLog(t)
+	f := setup(t)
+	f.a.auth.issuer.client.Transport = memory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, r.FormValue("token")+r.FormValue("client_assertion"), 500)
+	})}
+	w := post(f.a, "access-a", "/v1/requests", operator())
+	if w.Code != 503 || !strings.Contains(logs.String(), "500") || strings.Contains(logs.String(), "access-a") || strings.Contains(logs.String(), "eyJ") {
+		t.Error("missing or unsafe introspection diagnostic")
+	}
+	logs.Reset()
+	requestError(httptest.NewRecorder(), context.DeadlineExceeded)
+	if !strings.Contains(logs.String(), context.DeadlineExceeded.Error()) {
+		t.Error("missing database diagnostic")
+	}
+}

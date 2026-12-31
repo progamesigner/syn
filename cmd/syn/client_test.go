@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -157,5 +159,75 @@ echo fake-access
 	data, readErr := os.ReadFile(file)
 	if err != nil || readErr != nil || len(files) != 1 || !bytes.Contains(data, []byte("fake-user")) || bytes.Contains(data, []byte("operator")) {
 		t.Error("operator cache leak")
+	}
+}
+
+func fakeLofn(t *testing.T, script string) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "lofn"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+}
+
+func TestUserUnreachable(t *testing.T) {
+	fakeLofn(t, "echo access-a")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(credential{"cached", time.Now().Add(4 * time.Minute)})
+	}))
+	a := api{url: server.URL, client: server.Client()}
+	var out bytes.Buffer
+	err := execCredential(t.Context(), a, "user", &out, io.Discard)
+	server.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cached := range []bool{true, false} {
+		if !cached {
+			t.Setenv("HOME", t.TempDir())
+		}
+		out.Reset()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		err = execCredential(ctx, a, "user", &out, io.Discard)
+		if ctx.Err() != nil || cached != (err == nil) || cached != strings.Contains(out.String(), "cached") {
+			t.Errorf("cached=%v: %v, deadline=%v", cached, err, ctx.Err())
+		}
+		cancel()
+	}
+}
+
+func TestLofnDiagnostic(t *testing.T) {
+	fakeLofn(t, "echo 'machine not enrolled' >&2; exit 1")
+	var notice bytes.Buffer
+	err := execCredential(t.Context(), api{}, "user", io.Discard, &notice)
+	if err == nil || !strings.Contains(notice.String(), "machine not enrolled") {
+		t.Fatalf("missing Lofn diagnostic: %v", err)
+	}
+}
+
+func TestPollAfterLofnFailure(t *testing.T) {
+	fakeLofn(t, "echo access-a")
+	f := setup(t)
+	auth := f.a.auth.issuer.client.Transport.(memory)
+	var calls int
+	f.a.auth.issuer.client.Transport = memory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 2 {
+			http.Error(w, "unavailable", 500)
+			return
+		}
+		auth.ServeHTTP(w, r)
+	})}
+	start(t, f.b)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	a := memoryAPI(t, f.a)
+	go func() { done <- execCredential(ctx, a, "operator", io.Discard, io.Discard) }()
+	eventually(t, func() bool { return f.telegram.sent() == 1 })
+	f.telegram.approve(0)
+	if err := <-done; err != nil || calls < 3 || f.issued.Load() != 1 {
+		t.Fatalf("polls after creation: %d, issued: %d, error: %v", calls-1, f.issued.Load(), err)
 	}
 }

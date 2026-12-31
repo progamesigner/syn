@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"slices"
@@ -56,28 +57,45 @@ func (l lofn) authenticate(ctx context.Context, header string) (machine, int) {
 		"iat": now.Unix(), "exp": now.Add(30 * time.Second).Unix(),
 	}).Serialize()
 	if err != nil {
-		return machine{}, 502
+		log.Printf("Lofn: sign assertion: %v", err)
+		return machine{}, 503
 	}
 	form := url.Values{"token": {token}, "client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}, "client_assertion": {assertion}}
 	req, err := http.NewRequestWithContext(ctx, "POST", l.issuer.url+"/oauth/introspect", strings.NewReader(form.Encode()))
 	if err != nil {
-		return machine{}, 502
+		log.Printf("Lofn: build introspection request: %v", err)
+		return machine{}, 503
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := l.issuer.client.Do(req)
 	if err != nil {
-		return machine{}, 502
+		log.Printf("Lofn: introspection: %v", connectionError(err))
+		return machine{}, 503
 	}
 	defer resp.Body.Close()
 	var result struct {
 		machine
-		Active      bool
+		Active      *bool
 		Kind, Scope string
 	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result) != nil {
-		return machine{}, 502
+	if resp.StatusCode != 200 {
+		log.Printf("Lofn: introspection returned HTTP %d", resp.StatusCode)
+		return machine{}, 503
 	}
-	if !result.Active {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		log.Printf("Lofn: read introspection response: %v", connectionError(err))
+		return machine{}, 503
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		log.Printf("Lofn: decode introspection response: %v", err)
+		return machine{}, 503
+	}
+	if result.Active == nil {
+		log.Print("Lofn: missing active flag")
+		return machine{}, 503
+	}
+	if !*result.Active {
 		return machine{}, 401
 	}
 	if result.Kind != "instance" || result.Tenant != l.tenant || result.Sub == "" || result.Name == "" || !slices.Contains(strings.Split(result.Scope, " "), "syn") {

@@ -22,13 +22,13 @@ func execCredential(ctx context.Context, a api, role string, out, notice io.Writ
 	var c credential
 	var err error
 	if role == "user" {
-		c, err = cachedUser(ctx, a)
+		c, err = cachedUser(ctx, a, notice)
 	} else {
 		code := newCode()
 		if _, err = fmt.Fprintf(notice, "syn: confirmation code %s. Approve only the card that shows this code.\n", code); err != nil {
 			return err
 		}
-		c, err = fetch(ctx, a, request{uuid.New(), role, code})
+		c, err = fetch(ctx, a, notice, request{uuid.New(), role, code})
 	}
 	if err != nil {
 		return err
@@ -38,11 +38,13 @@ func execCredential(ctx context.Context, a api, role string, out, notice io.Writ
 	})
 }
 
-func fetch(ctx context.Context, a api, r request) (credential, error) {
+func fetch(ctx context.Context, a api, notice io.Writer, r request) (credential, error) {
 	var c credential
 	ctx, cancel := context.WithTimeout(ctx, cardLifetime)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, "lofn", "token", a.url).Output()
+	cmd := exec.CommandContext(ctx, "lofn", "token", a.url)
+	cmd.Stderr = notice
+	raw, err := cmd.Output()
 	if err != nil {
 		return c, fmt.Errorf("lofn token: %w", err)
 	}
@@ -55,14 +57,14 @@ func fetch(ctx context.Context, a api, r request) (credential, error) {
 		if err == nil {
 			break
 		}
-		if r.Item == "operator" && err == statusError(429) {
+		if r.Item == "user" {
+			return c, err
+		}
+		if err == statusError(429) {
 			return c, errors.New("operator request refused. The confirmation code above is void. Deny any pending card you did not start")
 		}
 		if err = waitForRetry(ctx, err); err != nil {
 			return c, err
-		}
-		if r.Item == "user" {
-			r.ID = uuid.New()
 		}
 	}
 	ttl := time.Hour
@@ -105,7 +107,7 @@ func waitForRetry(ctx context.Context, err error) error {
 	}
 }
 
-func cachedUser(ctx context.Context, a api) (credential, error) {
+func cachedUser(ctx context.Context, a api, notice io.Writer) (credential, error) {
 	var c credential
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -133,7 +135,7 @@ func cachedUser(ctx context.Context, a api) (credential, error) {
 	if cached && time.Until(c.Expiration) > 5*time.Minute {
 		return c, nil
 	}
-	fresh, err := fetch(ctx, a, request{ID: uuid.New(), Item: "user"})
+	fresh, err := fetch(ctx, a, notice, request{ID: uuid.New(), Item: "user"})
 	if err != nil {
 		if cached && valid(c, time.Hour) {
 			return c, nil

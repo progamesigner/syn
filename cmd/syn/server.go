@@ -111,6 +111,7 @@ func requestError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errConflict):
 		http.Error(w, err.Error(), 409)
 	default:
+		log.Printf("database request failed: %v", err)
 		http.Error(w, "database unavailable", 503)
 	}
 }
