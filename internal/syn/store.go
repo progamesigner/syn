@@ -146,13 +146,13 @@ func value(s *string) string {
 	return *s
 }
 
-// stored returns the role and target of a credential request.
-func stored(ctx context.Context, db *sql.DB, m machine, id uuid.UUID) (item, target string, err error) {
+// stored returns the role, target and state of a credential request.
+func stored(ctx context.Context, db *sql.DB, m machine, id uuid.UUID) (item, target, state string, err error) {
 	t := table.Request
 	var r model.Request
-	err = SELECT(t.ID, t.Item, t.Target).FROM(t).WHERE(t.ID.EQ(UUID(id)).AND(t.Tenant.EQ(String(m.Tenant))).AND(t.MachineID.EQ(String(m.Sub))).AND(t.Item.IN(String("user"), String("operator")))).
+	err = SELECT(t.ID, t.Item, t.Target, current()).FROM(t).WHERE(t.ID.EQ(UUID(id)).AND(t.Tenant.EQ(String(m.Tenant))).AND(t.MachineID.EQ(String(m.Sub))).AND(t.Item.IN(String("user"), String("operator")))).
 		QueryContext(ctx, db, &r)
-	return r.Item, value(r.Target), err
+	return r.Item, value(r.Target), r.Status, err
 }
 
 // claim spends an approved request for one of the items. An empty name matches any.
@@ -178,9 +178,13 @@ func claim(ctx context.Context, db *sql.DB, m machine, id uuid.UUID, name string
 	if !errors.Is(err, qrm.ErrNoRows) {
 		return r.Item, err
 	}
-	err = SELECT(CASE().WHEN(overdue()).THEN(String("expired")).ELSE(t.Status).AS("request.status")).
+	err = SELECT(current()).
 		FROM(t).WHERE(mine).QueryContext(ctx, db, &r)
 	return r.Status, err
+}
+
+func current() Projection {
+	return CASE().WHEN(overdue()).THEN(String("expired")).ELSE(table.Request.Status).AS("request.status")
 }
 
 func overdue() BoolExpression {

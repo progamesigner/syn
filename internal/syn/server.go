@@ -167,7 +167,7 @@ func (b *broker) collect(ctx context.Context, w http.ResponseWriter, r *http.Req
 	switch r.PathValue("result") {
 	case "credential":
 		var item, name string
-		if item, name, err = stored(ctx, b.db, m, id); err != nil {
+		if item, name, state, err = stored(ctx, b.db, m, id); err != nil {
 			requestError(w, err)
 			return
 		}
@@ -177,7 +177,9 @@ func (b *broker) collect(ctx context.Context, w http.ResponseWriter, r *http.Req
 			http.Error(w, "target or role not configured", 503)
 			return
 		}
-		state, err = claim(ctx, b.db, m, id, "", String("user"), String("operator"))
+		if state != "pending" {
+			state, err = claim(ctx, b.db, m, id, "", String("user"), String("operator"))
+		}
 	case "allowance":
 		state, err = claim(ctx, b.db, m, id, "", String("allow"))
 	case "key":
