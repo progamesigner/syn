@@ -116,7 +116,7 @@ func TestRunCommand(t *testing.T) {
 		name, content, script, want string
 		seal                        []string
 	}{
-		{"by-env", "TOKEN=" + testSecret + "\nOTHER=a=b\n", `echo "$TOKEN $OTHER"; exit 7`, testSecret + " a=b\n", nil},
+		{"by-env", "TOKEN=" + testSecret + "\r\nOTHER=a=b\n", `echo "$TOKEN $OTHER"; exit 7`, testSecret + " a=b\n", nil},
 		{"by-file", testSecret, `/bin/cat "$TOKEN_FILE"; echo " $TOKEN_FILE"; /usr/bin/stat -c %a "$TOKEN_FILE"; exit 7`, testSecret + " ", []string{"--file", "TOKEN_FILE"}},
 		{"by-stdin", testSecret, `/bin/cat; exit 7`, testSecret, []string{"--stdin"}},
 	} {

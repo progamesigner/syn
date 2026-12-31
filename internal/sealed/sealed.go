@@ -179,7 +179,9 @@ func UnwrapKey(k hpke.PrivateKey, info []byte, part string) ([]byte, error) {
 func Variables(content []byte) ([]string, error) {
 	var out []string
 	for line := range strings.Lines(string(content)) {
-		line = strings.TrimSuffix(line, "\n")
+		if rest, ok := strings.CutSuffix(line, "\n"); ok {
+			line = strings.TrimSuffix(rest, "\r")
+		}
 		if line == "" {
 			continue
 		}
