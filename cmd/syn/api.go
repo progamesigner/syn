@@ -63,6 +63,14 @@ func newAPI(endpoint, keyFile, caFile string) (api, error) {
 }
 
 func (a api) call(ctx context.Context, method, path string, body, out any) error {
+	key, err := readKey(a.keyFile)
+	if err != nil {
+		return err
+	}
+	return a.bearer(ctx, key, method, path, body, out)
+}
+
+func (a api) bearer(ctx context.Context, key, method, path string, body, out any) error {
 	var in io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -72,10 +80,6 @@ func (a api) call(ctx context.Context, method, path string, body, out any) error
 		in = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.url+path, in)
-	if err != nil {
-		return err
-	}
-	key, err := readKey(a.keyFile)
 	if err != nil {
 		return err
 	}

@@ -34,7 +34,7 @@ func run(args []string, out io.Writer) error {
 	}
 	env := os.Getenv
 	if len(args) == 2 && args[0] == "credential" && (args[1] == "user" || args[1] == "operator") {
-		client, err := newAPI(env("SYN_URL"), env("SYN_CLIENT_KEY_FILE"), env("SYN_CA_FILE"))
+		client, err := newAPI(env("SYN_URL"), "", env("SYN_CA_FILE"))
 		if err != nil {
 			return err
 		}
