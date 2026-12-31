@@ -60,8 +60,8 @@ func settings(t *testing.T) config.Server {
 		t.Fatal(err)
 	}
 	c := config.Server{URL: "https://syn.example.com", Issuer: "https://auth.example.com", PrivateKey: string(raw), DatabaseURL: "invalid",
-		Targets: []config.Target{{Tenant: "tenant", Kind: "kubernetes", Name: "dev", AccountNamespace: "accounts", Namespace: "workloads", Roles: []string{"user", "operator"}}}}
-	c.Telegram.TokenFile, c.Telegram.ChatID, c.Telegram.UserID = keyFile(t, testToken), testChat, testUser
+		Targets: []config.Target{{Tenant: "tenant", Kind: "kubernetes", Name: "dev", Credential: "service_account", AccountNamespace: "accounts", Namespace: "workloads", Roles: []string{"user", "operator"}}}}
+	c.Telegram.TokenFile, c.Tenants = keyFile(t, testToken), []config.Tenant{{ID: "tenant", ChatID: testChat, UserID: testUser}}
 	c.Sealing.KID, c.Sealing.PrivateKey = "test", base64.RawURLEncoding.EncodeToString(sealing)
 	return c
 }
@@ -103,7 +103,8 @@ type fixture struct {
 	issued        atomic.Int32
 }
 
-func setup(t *testing.T) *fixture {
+// setup starts two replicas. Each can change its own copy of the settings.
+func setup(t *testing.T, change ...func(*config.Server)) *fixture {
 	f := &fixture{telegram: newFakeTelegram(t)}
 	c := settings(t)
 	c.DatabaseURL = testDatabase(t)
@@ -165,7 +166,11 @@ func setup(t *testing.T) *fixture {
 		}
 		json.NewEncoder(w).Encode(map[string]any{"status": credential{"secret-credential", time.Now().Add(time.Duration(body.Spec.ExpirationSeconds) * time.Second)}})
 	}))
-	replica := func() *broker {
+	replica := func(i int) *broker {
+		c := c
+		if i < len(change) {
+			change[i](&c)
+		}
 		b, err := newBroker(c, k)
 		if err != nil {
 			t.Fatal(err)
@@ -175,7 +180,7 @@ func setup(t *testing.T) *fixture {
 		b.auth.issuer.client.Transport = memory{auth}
 		return b
 	}
-	f.a, f.b = replica(), replica()
+	f.a, f.b = replica(0), replica(1)
 	return f
 }
 

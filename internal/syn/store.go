@@ -34,6 +34,8 @@ type request struct {
 	Code    string    `json:"code"`
 	Name    string    `json:"name,omitempty"`
 	Program string    `json:"program,omitempty"`
+	Target  string    `json:"target,omitempty"`
+	account bool      // the target is the one that v0.4.0 issues for
 	unlock
 }
 
@@ -103,8 +105,8 @@ func create(ctx context.Context, db *sql.DB, m machine, r request) (state string
 					AND(t.ExpiresAt.IS_NOT_NULL()).AND(t.CreatedAt.GT(now.SUB(INTERVAL(10, SECOND)))))))
 			}
 		}
-		result, err := t.INSERT(t.ID, t.Tenant, t.MachineID, t.MachineName, t.Item, t.Code, t.Name, t.Program, t.Status, t.ExpiresAt, t.DecidedAt, t.IssuedAt).
-			QUERY(SELECT(UUID(r.ID), String(m.Tenant), String(m.Sub), String(m.Name), String(r.Item), optional(r.Code), optional(r.Name), optional(r.Program),
+		result, err := t.INSERT(t.ID, t.Tenant, t.MachineID, t.MachineName, t.Item, t.Code, t.Name, t.Program, t.Target, t.Status, t.ExpiresAt, t.DecidedAt, t.IssuedAt).
+			QUERY(SELECT(UUID(r.ID), String(m.Tenant), String(m.Sub), String(m.Name), String(r.Item), optional(r.Code), optional(r.Name), optional(r.Program), optional(r.Target),
 				String(state), expires, decided, issued).WHERE(free)).
 			ON_CONFLICT().DO_NOTHING().ExecContext(ctx, tx)
 		if err != nil {
@@ -125,7 +127,10 @@ func create(ctx context.Context, db *sql.DB, m machine, r request) (state string
 		if old.Tenant != m.Tenant || old.MachineID != m.Sub {
 			return qrm.ErrNoRows
 		}
-		if old.Item != r.Item || value(old.Code) != r.Code || value(old.Name) != r.Name || value(old.Program) != r.Program {
+		if old.Target == nil && r.account {
+			old.Target = &r.Target
+		}
+		if value(old.Target) != r.Target || old.Item != r.Item || value(old.Code) != r.Code || value(old.Name) != r.Name || value(old.Program) != r.Program {
 			return errConflict
 		}
 		state = old.Status
@@ -139,6 +144,15 @@ func value(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+// stored returns the role and target of a credential request.
+func stored(ctx context.Context, db *sql.DB, m machine, id uuid.UUID) (item, target string, err error) {
+	t := table.Request
+	var r model.Request
+	err = SELECT(t.ID, t.Item, t.Target).FROM(t).WHERE(t.ID.EQ(UUID(id)).AND(t.Tenant.EQ(String(m.Tenant))).AND(t.MachineID.EQ(String(m.Sub))).AND(t.Item.IN(String("user"), String("operator")))).
+		QueryContext(ctx, db, &r)
+	return r.Item, value(r.Target), err
 }
 
 // claim spends an approved request for one of the items. An empty name matches any.

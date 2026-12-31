@@ -1,6 +1,7 @@
 package syn
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql/driver"
@@ -124,7 +125,16 @@ func (b *broker) pollAnswers(ctx context.Context) {
 
 func (b *broker) answer(ctx context.Context, u telegramUpdate) error {
 	p := u.Press
-	if p == nil || p.Message == nil || p.From.ID != b.channel.user || p.Message.Chat.ID != b.channel.chat {
+	if p == nil || p.Message == nil {
+		return nil
+	}
+	var tenants []Expression
+	for _, t := range b.auth.tenants {
+		if t.UserID == p.From.ID && t.ChatID == p.Message.Chat.ID {
+			tenants = append(tenants, String(t.ID))
+		}
+	}
+	if tenants == nil {
 		return nil
 	}
 	action, raw, _ := strings.Cut(p.Data, ":")
@@ -138,7 +148,7 @@ func (b *broker) answer(ctx context.Context, u telegramUpdate) error {
 	}
 	t := table.Request
 	_, err = t.UPDATE().SET(t.Status.SET(String(state)), t.DecidedAt.SET(now), t.DecidedBy.SET(Int64(p.From.ID))).
-		WHERE(t.ID.EQ(UUID(id)).AND(t.Tenant.EQ(String(b.auth.tenant))).AND(t.Status.EQ(String("pending"))).AND(t.ExpiresAt.GT(now))).
+		WHERE(t.ID.EQ(UUID(id)).AND(t.Tenant.IN(tenants...)).AND(t.Status.EQ(String("pending"))).AND(t.ExpiresAt.GT(now))).
 		ExecContext(ctx, b.db)
 	if err == nil {
 		b.channel.acknowledge(ctx, p.ID)
@@ -157,9 +167,13 @@ func (b *broker) refresh(ctx context.Context) error {
 	if _, err := t.UPDATE().SET(t.Status.SET(String("expired"))).WHERE(overdue()).ExecContext(ctx, b.db); err != nil {
 		return err
 	}
+	var tenants []Expression
+	for id := range b.auth.tenants {
+		tenants = append(tenants, String(id))
+	}
 	var cards []model.Request
 	err := SELECT(t.AllColumns).FROM(t).
-		WHERE(t.Tenant.EQ(String(b.auth.tenant)).AND(
+		WHERE(t.Tenant.IN(tenants...).AND(
 			t.Status.EQ(String("pending")).AND(t.MessageID.IS_NULL()).
 				OR(t.Status.NOT_EQ(String("pending")).AND(t.MessageID.IS_NOT_NULL()).AND(NOT(t.CardClosed))))).
 		ORDER_BY(t.CreatedAt).QueryContext(ctx, b.db, &cards)
@@ -180,11 +194,12 @@ func (b *broker) refresh(ctx context.Context) error {
 }
 
 func (b *broker) prompt(r model.Request) string {
-	who := fmt.Sprintf("machine %q (%s)", r.MachineName, r.MachineID)
+	who := fmt.Sprintf("machine %q (%s) of tenant %s", r.MachineName, r.MachineID, r.Tenant)
 	var what string
 	switch r.Item {
 	case "operator":
-		what = fmt.Sprintf("Grant %s operator access to Kubernetes %s in namespace %s for 30 minutes?", who, b.target.Name, b.target.Namespace)
+		target, _ := b.find(r.Tenant, value(r.Target))
+		what = fmt.Sprintf("Grant %s operator access to Kubernetes %s in namespace %s for 30 minutes?", who, cmp.Or(value(r.Target), target.Name), target.Namespace)
 	case "unlock":
 		what = fmt.Sprintf("Let %s open sealed file %s once for program %q?", who, value(r.Name), value(r.Program))
 	case "allow":
@@ -196,10 +211,12 @@ func (b *broker) prompt(r model.Request) string {
 func (b *broker) updateCard(ctx context.Context, r model.Request) error {
 	t := table.Request
 	c := card{r.ID.String(), b.prompt(r)}
+	channel := b.channel
+	channel.chat = b.auth.tenants[r.Tenant].ChatID
 	if r.MessageID == nil {
 		send, cancel := context.WithTimeout(ctx, sendTimeout)
 		defer cancel()
-		message, err := b.channel.notify(send, c)
+		message, err := channel.notify(send, c)
 		if err != nil {
 			return err
 		}
@@ -209,7 +226,7 @@ func (b *broker) updateCard(ctx context.Context, r model.Request) error {
 	outcome := map[string]string{"issued": "Approved", "approved": "Approved", "denied": "Denied", "expired": "Expired"}[r.Status]
 	edit, cancel := context.WithTimeout(ctx, closeTimeout)
 	defer cancel()
-	if err := b.channel.close(edit, c, *r.MessageID, outcome); err != nil && err != statusError(400) {
+	if err := channel.close(edit, c, *r.MessageID, outcome); err != nil && err != statusError(400) {
 		return err
 	}
 	_, err := t.UPDATE().SET(t.CardClosed.SET(Bool(true))).WHERE(t.ID.EQ(UUID(r.ID)).AND(NOT(t.CardClosed))).ExecContext(ctx, b.db)

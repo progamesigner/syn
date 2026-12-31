@@ -29,6 +29,8 @@ const (
 	testToken = "123456:synthetic-token_value"
 	testChat  = -1001234567890
 	testUser  = 4242
+	otherChat = -1009876543210
+	otherUser = 2424
 )
 
 type pressed struct {
@@ -157,7 +159,7 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var result any = true
 	switch method {
 	case "sendMessage":
-		if body.Chat != testChat || body.Markup == nil || len(body.Markup.Rows) != 1 || len(body.Markup.Rows[0]) != 2 {
+		if body.Chat != testChat && body.Chat != otherChat || body.Markup == nil || len(body.Markup.Rows) != 1 || len(body.Markup.Rows[0]) != 2 {
 			f.t.Fatal("wrong card")
 		}
 		row := body.Markup.Rows[0]
@@ -199,7 +201,7 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "answerCallbackQuery":
 		f.set(func() { f.acks = append(f.acks, body.Query) })
 	case "editMessageText":
-		if body.Chat != testChat || body.Message == 0 || body.Markup != nil {
+		if body.Chat != testChat && body.Chat != otherChat || body.Message == 0 || body.Markup != nil {
 			f.t.Error("wrong edit")
 		}
 		f.set(func() { f.edits = append(f.edits, body.Text) })
@@ -222,7 +224,7 @@ func (m memory) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (f *fakeTelegram) channel() telegram {
-	return telegram{url: "https://telegram.test", token: testToken, chat: testChat, user: testUser, client: &http.Client{Transport: memory{f}}}
+	return telegram{url: "https://telegram.test", token: testToken, client: &http.Client{Transport: memory{f}}}
 }
 
 func TestTokenStaysSecret(t *testing.T) {
@@ -259,7 +261,7 @@ func TestTokenStaysSecret(t *testing.T) {
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
-			ch := telegram{url: broken.URL, token: testToken, chat: testChat, user: testUser, client: client}
+			ch := telegram{url: broken.URL, token: testToken, chat: testChat, client: client}
 			_, sendErr := ch.notify(ctx, card{id: "id", prompt: "prompt"})
 			_, pollErr := ch.poll(ctx, 0)
 			editErr := ch.close(ctx, card{id: "id"}, 1, "Denied")

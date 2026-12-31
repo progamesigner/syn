@@ -28,14 +28,15 @@ type credential struct {
 }
 
 type broker struct {
-	issuer  kubernetes
-	db      *sql.DB
-	auth    lofn
-	channel telegram
-	target  config.Target
-	kid     string
-	key     hpke.PrivateKey
-	routes  *http.ServeMux
+	kubernetes api
+	signers    map[string]signer
+	db         *sql.DB
+	auth       lofn
+	channel    telegram
+	targets    []config.Target
+	kid        string
+	key        hpke.PrivateKey
+	routes     *http.ServeMux
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) bool {
@@ -80,7 +81,8 @@ func (b *broker) request(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return
 	}
 	if fresh && req.Item == "user" {
-		b.issue(ctx, w, req.ID, "user")
+		target, _ := b.find(m.Tenant, req.Target)
+		b.issue(ctx, w, m, req.ID, target, "user")
 		return
 	}
 	reply(w, map[string]string{"status": state})
@@ -93,19 +95,32 @@ func (b *broker) accept(m machine, r *request) bool {
 	}
 	switch r.Item {
 	case "user", "operator":
-		return r.Name == "" && r.Program == "" && r.unlock == unlock{} && slices.Contains(b.target.Roles, r.Item)
+		t, ok := b.find(m.Tenant, r.Target)
+		r.Target, r.account = t.Name, t.Credential == "service_account"
+		return ok && r.Name == "" && r.Program == "" && r.unlock == unlock{} && slices.Contains(t.Roles, r.Item)
 	case "allow":
-		return sealed.ValidName(r.Name) && r.Program == "" && r.unlock == unlock{}
+		return r.Target == "" && sealed.ValidName(r.Name) && r.Program == "" && r.unlock == unlock{}
 	case "unlock":
 		h, _, err := b.open(m, r.unlock)
 		_, keyErr := sealed.ParsePublicKey(r.PublicKey)
-		if err != nil || keyErr != nil || r.Name != "" || r.Program == "" || len(r.Program) > 255 || strings.ContainsFunc(r.Program, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		if err != nil || keyErr != nil || r.Target != "" || r.Name != "" || r.Program == "" || len(r.Program) > 255 || strings.ContainsFunc(r.Program, func(c rune) bool { return !unicode.IsPrint(c) }) {
 			return false
 		}
 		r.Name = h.Name
 		return true
 	}
 	return false
+}
+
+// find returns a tenant's target. v0.4.0 names none and only knows the service accounts.
+func (b *broker) find(tenant, name string) (config.Target, bool) {
+	i := slices.IndexFunc(b.targets, func(t config.Target) bool {
+		return t.Tenant == tenant && (t.Name == name || name == "" && t.Credential == "service_account")
+	})
+	if i < 0 {
+		return config.Target{}, false
+	}
+	return b.targets[i], true
 }
 
 func (b *broker) open(m machine, u unlock) (sealed.Header, []byte, error) {
@@ -147,8 +162,20 @@ func (b *broker) collect(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return
 	}
 	var state, name, wrapped string
+	var target config.Target
 	switch r.PathValue("result") {
 	case "credential":
+		var item, name string
+		if item, name, err = stored(ctx, b.db, m, id); err != nil {
+			requestError(w, err)
+			return
+		}
+		var ok bool
+		// Another replica may still offer it.
+		if target, ok = b.find(m.Tenant, name); !ok || !slices.Contains(target.Roles, item) {
+			http.Error(w, "target or role not configured", 503)
+			return
+		}
 		state, err = claim(ctx, b.db, m, id, "", String("user"), String("operator"))
 	case "allowance":
 		state, err = claim(ctx, b.db, m, id, "", String("allow"))
@@ -183,7 +210,7 @@ func (b *broker) collect(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	switch state {
 	case "operator":
-		b.issue(ctx, w, id, "operator")
+		b.issue(ctx, w, m, id, target, "operator")
 	case "unlock":
 		slog.Info("sealed file unlocked", "request", id, "machine", m.Sub, "name", name)
 		reply(w, map[string]string{"key": wrapped})
@@ -232,12 +259,18 @@ func requestError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (b *broker) issue(ctx context.Context, w http.ResponseWriter, id uuid.UUID, item string) {
+func (b *broker) issue(ctx context.Context, w http.ResponseWriter, m machine, id uuid.UUID, target config.Target, item string) {
 	ttl := time.Hour
 	if item == "operator" {
 		ttl = 30 * time.Minute
 	}
-	c, err := b.issuer.issue(ctx, item, ttl)
+	var c credential
+	var err error
+	if target.Credential == "signed" {
+		c, err = b.signers[m.Tenant].issue(m, id, target.Name, item, ttl)
+	} else {
+		c, err = kubernetes{b.kubernetes, target.AccountNamespace}.issue(ctx, item, ttl)
+	}
 	if err != nil || !valid(c, ttl) {
 		slog.Error("credential issuance failed", "request", id, "role", item)
 		http.Error(w, "credential unavailable", 502)

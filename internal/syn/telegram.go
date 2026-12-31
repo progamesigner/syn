@@ -25,10 +25,10 @@ const (
 
 var telegramToken = regexp.MustCompile("^[0-9]+:[A-Za-z0-9_-]+$")
 
-// telegram sends a card to one chat and accepts button presses from one user.
+// telegram sends a card to one chat.
 type telegram struct {
 	url, token string
-	chat, user int64
+	chat       int64
 	client     *http.Client
 }
 

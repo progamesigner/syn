@@ -22,9 +22,10 @@ import (
 )
 
 type lofn struct {
-	issuer          api
-	service, tenant string
-	signer          jose.Signer
+	issuer  api
+	service string
+	tenants map[string]config.Tenant
+	signer  jose.Signer
 }
 
 func newLofn(c config.Server) (lofn, error) {
@@ -36,16 +37,28 @@ func newLofn(c config.Server) (lofn, error) {
 	if _, err = newAPI(service, "", ""); err != nil {
 		return lofn{}, err
 	}
+	key, err := parseJWK(c.PrivateKey)
+	if err != nil {
+		return lofn{}, err
+	}
+	tenants := map[string]config.Tenant{}
+	for _, t := range c.Tenants {
+		tenants[t.ID] = t
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, new(jose.SignerOptions).WithType("client-authentication+jwt"))
+	return lofn{issuer, service, tenants, signer}, err
+}
+
+func parseJWK(raw string) (jose.JSONWebKey, error) {
 	var key jose.JSONWebKey
-	if json.Unmarshal([]byte(c.PrivateKey), &key) != nil {
-		return lofn{}, errors.New("invalid private_key")
+	if json.Unmarshal([]byte(raw), &key) != nil {
+		return key, errors.New("invalid private JWK")
 	}
 	k, ok := key.Key.(*ecdsa.PrivateKey)
 	if !ok || !key.Valid() || k.Curve != elliptic.P256() {
-		return lofn{}, errors.New("expected a private P-256 JWK")
+		return key, errors.New("expected a private P-256 JWK")
 	}
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, new(jose.SignerOptions).WithType("client-authentication+jwt"))
-	return lofn{issuer, service, c.Targets[0].Tenant, signer}, err
+	return key, nil
 }
 
 func (l lofn) authenticate(ctx context.Context, header string) (machine, int) {
@@ -100,7 +113,7 @@ func (l lofn) authenticate(ctx context.Context, header string) (machine, int) {
 	if !*result.Active {
 		return machine{}, 401
 	}
-	if result.Kind != "instance" || result.Tenant != l.tenant || result.Sub == "" || result.Name == "" || !slices.Contains(strings.Split(result.Scope, " "), "syn") {
+	if _, ok := l.tenants[result.Tenant]; result.Kind != "instance" || !ok || result.Sub == "" || result.Name == "" || !slices.Contains(strings.Split(result.Scope, " "), "syn") {
 		return machine{}, 403
 	}
 	return result.machine, 0

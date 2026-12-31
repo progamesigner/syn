@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -80,9 +81,11 @@ func runServer(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	k, err := newAPI("https://kubernetes.default.svc", saDir+"token", saDir+"ca.crt")
-	if err != nil {
-		return err
+	var k api
+	if slices.ContainsFunc(c.Targets, func(t config.Target) bool { return t.Credential == "service_account" }) {
+		if k, err = newAPI("https://kubernetes.default.svc", saDir+"token", saDir+"ca.crt"); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -115,7 +118,6 @@ func serve(server *http.Server, listen func() error) error {
 }
 
 func newBroker(c config.Server, k api) (*broker, error) {
-	target := c.Targets[0]
 	auth, err := newLofn(c)
 	if err != nil {
 		return nil, err
@@ -132,12 +134,20 @@ func newBroker(c config.Server, k api) (*broker, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &broker{issuer: kubernetes{k, target.AccountNamespace}, auth: auth, db: db, channel: channel, target: target, kid: c.Sealing.KID, key: key}
+	b := &broker{kubernetes: k, signers: map[string]signer{}, auth: auth, db: db, channel: channel, targets: c.Targets, kid: c.Sealing.KID, key: key}
 	b.routes = http.NewServeMux()
 	b.routes.HandleFunc("POST /v1/requests", b.authenticated(b.request))
 	b.routes.HandleFunc("POST /v1/requests/{id}/{result}", b.authenticated(b.collect))
 	b.routes.HandleFunc("POST /v1/files", b.authenticated(b.register))
 	b.routes.HandleFunc("DELETE /v1/allowances/{name}", b.authenticated(b.disallow))
+	for _, t := range c.Tenants {
+		if len(t.SigningKeys) == 0 {
+			continue
+		}
+		if b.signers[t.ID], err = newSigner(b.routes, c.TokenIssuer, t); err != nil {
+			return nil, fmt.Errorf("tenant %s: %w", t.ID, err)
+		}
+	}
 	return b, nil
 }
 
@@ -155,5 +165,5 @@ func newTelegram(c config.Server) (telegram, error) {
 	}
 	// Find a dead connection within sendTimeout, so that the next card or poll uses a new one.
 	t.client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
-	return telegram{url: t.url, token: token, chat: c.Telegram.ChatID, user: c.Telegram.UserID, client: t.client}, nil
+	return telegram{url: t.url, token: token, client: t.client}, nil
 }

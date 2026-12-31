@@ -51,7 +51,7 @@ func TestRestartAndClaimOnce(t *testing.T) {
 	})
 	stop()
 	c := f.telegram.card(0)
-	for _, part := range []string{"desk", "ins_a", "workloads", "dev", r.Code, r.ID.String()} {
+	for _, part := range []string{"desk", "ins_a", "of tenant tenant", "workloads", "dev", r.Code, r.ID.String()} {
 		if !strings.Contains(c.text, part) {
 			t.Errorf("missing %q", part)
 		}
