@@ -208,6 +208,17 @@ func TestUserUnreachable(t *testing.T) {
 	}
 }
 
+func TestSlowWorkstationClock(t *testing.T) {
+	fakeLofn(t, "echo access-a")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(credential{"fresh", time.Now().Add(time.Hour + time.Minute)})
+	}))
+	defer server.Close()
+	if err := execCredential(t.Context(), api{url: server.URL, client: server.Client()}, "user", io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCachePerTargetAndMachine(t *testing.T) {
 	fakeLofn(t, "echo access-a")
 	file := keyFile(t, "machine a")

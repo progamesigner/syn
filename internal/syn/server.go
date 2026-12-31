@@ -271,7 +271,7 @@ func (b *broker) issue(ctx context.Context, w http.ResponseWriter, m machine, id
 	} else {
 		c, err = kubernetes{b.kubernetes, target.AccountNamespace}.issue(ctx, item, ttl)
 	}
-	if err != nil || !valid(c, ttl) {
+	if err != nil || !valid(c) || time.Until(c.Expiration) > ttl+5*time.Second {
 		slog.Error("credential issuance failed", "request", id, "role", item)
 		http.Error(w, "credential unavailable", 502)
 		return
@@ -280,7 +280,4 @@ func (b *broker) issue(ctx context.Context, w http.ResponseWriter, m machine, id
 	reply(w, c)
 }
 
-func valid(c credential, ttl time.Duration) bool {
-	now := time.Now()
-	return c.Token != "" && c.Expiration.After(now) && !c.Expiration.After(now.Add(ttl+5*time.Second))
-}
+func valid(c credential) bool { return c.Token != "" && c.Expiration.After(time.Now()) }

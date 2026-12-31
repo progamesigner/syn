@@ -52,11 +52,7 @@ func fetchCredential(ctx context.Context, a api, notice io.Writer, r request) (c
 	if err := fetch(ctx, a, notice, r, "credential", nil, &c); err != nil {
 		return credential{}, err
 	}
-	ttl := time.Hour
-	if r.Item == "operator" {
-		ttl = 30 * time.Minute
-	}
-	if !valid(c, ttl) {
+	if !valid(c) {
 		return credential{}, fmt.Errorf("invalid %s credential", r.Item)
 	}
 	return c, nil
@@ -187,13 +183,13 @@ func cachedUser(ctx context.Context, a api, target string, notice io.Writer) (cr
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return c, err
 	}
-	cached := json.Unmarshal(raw, &c) == nil && valid(c, time.Hour)
+	cached := json.Unmarshal(raw, &c) == nil && valid(c)
 	if cached && time.Until(c.Expiration) > 5*time.Minute {
 		return c, nil
 	}
 	fresh, err := fetchCredential(ctx, a, notice, request{ID: uuid.New(), Item: "user", Target: target})
 	if err != nil {
-		if cached && valid(c, time.Hour) {
+		if cached && valid(c) {
 			return c, nil
 		}
 		return credential{}, err
