@@ -21,7 +21,6 @@ type credential struct {
 }
 
 type broker struct {
-	clientKey          string
 	issuer             kubernetes
 	db                 *pgxpool.Pool
 	auth               lofn
@@ -43,10 +42,6 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	if r.URL.Path == "/v1/credentials" && b.clientKey != "" {
-		b.legacy(w, r.WithContext(ctx))
-		return
-	}
 	const path = "/v1/requests"
 	var id uuid.UUID
 	if r.URL.Path != path {

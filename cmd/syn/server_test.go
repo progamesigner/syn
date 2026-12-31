@@ -51,7 +51,6 @@ func settings(t *testing.T) map[string]string {
 	return map[string]string{
 		"SYN_PRIVATE_KEY": string(raw), "SYN_TENANT": "tenant", "SYN_DATABASE_URL": "invalid", "SYN_ISSUER": "https://auth.example.com", "SYN_URL": "https://syn.example.com",
 		"SYN_CLUSTER": "dev", "SYN_ACCOUNT_NAMESPACE": "accounts", "SYN_TARGET_NAMESPACE": "workloads",
-		"SYN_CLIENT_KEY_FILE": keyFile(t, "test-key"+strings.Repeat("x", 32)),
 		"TELEGRAM_TOKEN_FILE": keyFile(t, testToken), "TELEGRAM_CHAT_ID": "-1001234567890", "TELEGRAM_USER_ID": "4242",
 	}
 }
@@ -68,7 +67,6 @@ func TestConfiguration(t *testing.T) {
 		"user is a chat":        {"TELEGRAM_USER_ID": "-4242"},
 		"no token":              {"TELEGRAM_TOKEN_FILE": ""},
 		"malformed token":       {"TELEGRAM_TOKEN_FILE": keyFile(t, testToken+"/../x")},
-		"short client key":      {"SYN_CLIENT_KEY_FILE": keyFile(t, "short")},
 		"bad account namespace": {"SYN_ACCOUNT_NAMESPACE": "a/b"},
 		"bad target namespace":  {"SYN_TARGET_NAMESPACE": "a b"},
 	} {
@@ -76,26 +74,6 @@ func TestConfiguration(t *testing.T) {
 		maps.Copy(env, change)
 		if _, err := newBroker(t.Context(), func(k string) string { return env[k] }, api{}); err == nil || strings.Contains(err.Error(), "synthetic-token") {
 			t.Errorf("%s: %v", name, err)
-		}
-	}
-}
-
-func TestRejectInvalidRequests(t *testing.T) {
-	for _, tc := range []struct {
-		key, body string
-		code      int
-	}{
-		{"wrong", `{"role":"user"}`, 401},
-		{"test", `{"role":"admin"}`, 403},
-		{"test", `{"role":"user","namespace":"other"}`, 400},
-		{"test", `{"role":"user"}{}`, 400},
-	} {
-		req := httptest.NewRequest("POST", "/v1/credentials", strings.NewReader(tc.body))
-		req.Header.Set("Authorization", "Bearer "+tc.key)
-		w := httptest.NewRecorder()
-		(&broker{clientKey: "test"}).ServeHTTP(w, req)
-		if w.Code != tc.code || w.Header().Get("Cache-Control") != "no-store" {
-			t.Errorf("unexpected status %d", w.Code)
 		}
 	}
 }
@@ -244,20 +222,6 @@ func TestIdentity(t *testing.T) {
 		if strings.Contains(dump+logs.String(), secret) {
 			t.Fatal("secret in log or database")
 		}
-	}
-}
-
-func TestLegacyUserOnly(t *testing.T) {
-	f := setup(t)
-	for _, role := range []string{"user", "operator"} {
-		w := post(f.a, f.a.clientKey, "/v1/credentials", map[string]string{"role": role})
-		if role == "user" && w.Code != 200 || role == "operator" && w.Code != 403 {
-			t.Errorf("%s: %d", role, w.Code)
-		}
-	}
-	f.b.clientKey = ""
-	if post(f.b, f.a.clientKey, "/v1/credentials", nil).Code != 404 || f.issued.Load() != 1 {
-		t.Error("legacy route")
 	}
 }
 

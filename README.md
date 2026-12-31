@@ -51,7 +51,6 @@ Keep node clocks synchronized. Set `terminationGracePeriodSeconds` to at least 1
 | SYN_TENANT | ID of the only tenant allowed to use this cluster |
 | SYN_PRIVATE_KEY | Private P-256 JWK as JSON for signing ES256 introspection assertions |
 | SYN_DATABASE_URL | PostgreSQL connection URL |
-| SYN_CLIENT_KEY_FILE | Optional path to the old shared key of at least 32 bytes for user access during migration |
 | SYN_TLS_CERT_FILE, SYN_TLS_KEY_FILE | Server certificate chain and private key paths |
 | TELEGRAM_TOKEN_FILE | Path to the bot token |
 | TELEGRAM_CHAT_ID | Numeric ID of the chat that receives cards |
@@ -61,7 +60,7 @@ The two namespaces can be the same. SYN_TARGET_NAMESPACE only sets the text on t
 
 Create a bot for Syn alone and add it to the chat. Syn reads button presses with `getUpdates`, so the bot must have no webhook and no other program may poll it. Keep its `callback_query_mode` at `default`.
 
-Keep the bot token and Kubernetes credentials on the server. Supply `SYN_DATABASE_URL`, `SYN_PRIVATE_KEY`, `SYN_ISSUER` and `SYN_TENANT` from a Secret and `SYN_URL` from a ConfigMap. Restart Syn after rotating the bot token or the shared key.
+Keep the bot token and Kubernetes credentials on the server. Supply `SYN_DATABASE_URL`, `SYN_PRIVATE_KEY`, `SYN_ISSUER` and `SYN_TENANT` from a Secret and `SYN_URL` from a ConfigMap. Restart Syn after rotating the bot token.
 
 ## Configure kubectl
 
@@ -111,12 +110,9 @@ kubectl --context operator auth can-i create pods/exec
 
 Run the credential command through kubectl. Its standard output contains a live token.
 
-## Upgrade from v0.2.0
+## Upgrade from v0.3.0
 
-1. Deploy Lofn v0.2.1 so introspection returns the machine name. Configure the service key, database and environment above.
-2. Deploy Syn v0.3.0 with the existing `SYN_CLIENT_KEY_FILE`. The old `POST /v1/credentials` endpoint accepts only `user`. Omitting the variable disables the endpoint. Keep the old Kubernetes Lease and its permissions for rollback. Finish the rollout before requesting operator access because v0.2.0 and v0.3.0 use different locks.
-3. Enroll each workstation and install the new plugin. Check both contexts on each machine. Until upgraded, workstations can still read with the shared key. To roll back, restore v0.2.0 and the shared-key plugin. The old server ignores the new database.
-4. After every workstation has switched, deploy v0.3.1 to remove shared-key support. Delete the shared key, Lease and Lease permissions.
+After every workstation has enrolled with Lofn, remove `SYN_CLIENT_KEY_FILE` and its volume mount from the Deployment. Deploy Syn v0.3.1, then delete the old key, the `syn-approval` Lease and its Role.
 
 ## License
 

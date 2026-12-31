@@ -100,16 +100,6 @@ func newBroker(ctx context.Context, env func(string) string, k api) (*broker, er
 	if err != nil {
 		return nil, err
 	}
-	var key string
-	if env("SYN_CLIENT_KEY_FILE") != "" {
-		key, err = readKey(env("SYN_CLIENT_KEY_FILE"))
-		if err != nil {
-			return nil, err
-		}
-		if len(key) < 32 {
-			return nil, errors.New("client key must be at least 32 bytes")
-		}
-	}
 	channel, err := newTelegram(env)
 	if err != nil {
 		return nil, err
@@ -118,7 +108,7 @@ func newBroker(ctx context.Context, env func(string) string, k api) (*broker, er
 	if err != nil {
 		return nil, err
 	}
-	return &broker{clientKey: key, issuer: kubernetes{k, accounts}, auth: auth, db: db, channel: channel, cluster: env("SYN_CLUSTER"), namespace: target}, nil
+	return &broker{issuer: kubernetes{k, accounts}, auth: auth, db: db, channel: channel, cluster: env("SYN_CLUSTER"), namespace: target}, nil
 }
 
 func newTelegram(env func(string) string) (telegram, error) {
