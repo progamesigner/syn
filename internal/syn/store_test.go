@@ -2,15 +2,18 @@ package syn
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/amacneil/dbmate/v2/pkg/dbmate"
+	_ "github.com/amacneil/dbmate/v2/pkg/driver/postgres"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func testDatabase(t *testing.T) string {
@@ -41,15 +44,20 @@ func testDatabase(t *testing.T) string {
 	q.Set("search_path", schema)
 	q.Set("application_name", schema)
 	u.RawQuery = q.Encode()
+	migrations := dbmate.New(u)
+	migrations.MigrationsDir, migrations.AutoDumpSchema, migrations.Log = []string{"../../migrations"}, false, io.Discard
+	if err = migrations.Migrate(); err != nil {
+		t.Fatal(err)
+	}
 	return u.String()
 }
 
-func testPool(t *testing.T, dsn string) *pgxpool.Pool {
-	db, err := openStore(t.Context(), dsn)
+func testPool(t *testing.T, dsn string) *sql.DB {
+	db, err := openStore(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(db.Close)
+	t.Cleanup(func() { db.Close() })
 	return db
 }
 
@@ -59,9 +67,9 @@ func TestMachineLimits(t *testing.T) {
 	m := machine{"tenant", "ins_a", "desk"}
 	ctx := t.Context()
 	results := make(chan error, 2)
-	for _, db := range []*pgxpool.Pool{a, b} {
+	for _, db := range []*sql.DB{a, b} {
 		go func() {
-			_, _, err := create(ctx, db, m, request{uuid.New(), "operator", "ABC-234"})
+			_, _, err := create(ctx, db, m, request{ID: uuid.New(), Item: "operator", Code: "ABC-234"})
 			results <- err
 		}()
 	}
@@ -72,7 +80,7 @@ func TestMachineLimits(t *testing.T) {
 	if !errors.Is(first, errLimited) || second != nil {
 		t.Fatalf("concurrent requests: %v, %v", first, second)
 	}
-	r := request{uuid.New(), "operator", "DEF-567"}
+	r := request{ID: uuid.New(), Item: "operator", Code: "DEF-567"}
 	for _, step := range []struct {
 		sql  string
 		want error
@@ -82,7 +90,7 @@ func TestMachineLimits(t *testing.T) {
 		{"UPDATE request SET created_at=now()-interval '11 seconds'", errLimited},
 		{"UPDATE request SET created_at=now()-interval '3 minutes',expires_at=now()-interval '1 minute' WHERE status='pending'", nil},
 	} {
-		if _, err := a.Exec(ctx, step.sql); err != nil {
+		if _, err := a.ExecContext(ctx, step.sql); err != nil {
 			t.Fatal(err)
 		}
 		r.ID = uuid.New()

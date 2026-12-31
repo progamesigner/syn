@@ -2,123 +2,200 @@ package syn
 
 import (
 	"context"
-	"embed"
+	"database/sql"
 	"errors"
-	"fmt"
 
+	. "github.com/go-jet/jet/v2/postgres"
+	"github.com/go-jet/jet/v2/qrm"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/progamesigner/syn/internal/db/syn/public/model"
+	"github.com/progamesigner/syn/internal/db/syn/public/table"
 )
 
-//go:embed migrations/*.sql
-var migrations embed.FS
+// The connection's search_path picks the schema, not the one Jet generated from.
+func init() { table.UseSchema("") }
 
-func openStore(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
-	db, err := pgxpool.New(ctx, dsn)
+func openStore(dsn string) (*sql.DB, error) {
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, errors.New("invalid SYN_DATABASE_URL")
+		return nil, errors.New("invalid database_url")
 	}
-	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(current_schema()::regnamespace::oid::bigint);
-            CREATE TABLE IF NOT EXISTS schema_version(version integer PRIMARY KEY)`); err != nil {
-			return err
-		}
-		var version int
-		if err := tx.QueryRow(ctx, "SELECT COALESCE(max(version),0) FROM schema_version").Scan(&version); err != nil {
-			return err
-		}
-		files, err := migrations.ReadDir("migrations")
-		if err != nil {
-			return err
-		}
-		if version > len(files) {
-			return fmt.Errorf("unsupported database version %d", version)
-		}
-		for i, file := range files[version:] {
-			data, err := migrations.ReadFile("migrations/" + file.Name())
-			if err != nil {
-				return err
-			}
-			if _, err = tx.Exec(ctx, string(data)); err != nil {
-				return err
-			}
-			if _, err = tx.Exec(ctx, "INSERT INTO schema_version VALUES ($1)", version+i+1); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
+	db.SetMaxOpenConns(10)
 	return db, nil
 }
 
 type machine struct{ Tenant, Sub, Name string }
 type request struct {
-	ID   uuid.UUID `json:"id"`
-	Item string    `json:"item"`
-	Code string    `json:"code"`
+	ID      uuid.UUID `json:"id"`
+	Item    string    `json:"item"`
+	Code    string    `json:"code"`
+	Name    string    `json:"name,omitempty"`
+	Program string    `json:"program,omitempty"`
+	unlock
+}
+
+// unlock is what Syn needs to open a sealed file's key. Syn never stores it.
+type unlock struct {
+	Header    string `json:"header,omitempty"`
+	Key       string `json:"key,omitempty"`
+	PublicKey string `json:"public_key,omitempty"`
 }
 
 var errConflict = errors.New("request content changed")
-var errLimited = errors.New("operator request pending or cooling down")
+var errLimited = errors.New("request pending or cooling down")
 
-func create(ctx context.Context, db *pgxpool.Pool, m machine, r request) (state string, fresh bool, err error) {
-	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		if r.Item == "operator" {
-			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(current_schema()::regnamespace::oid::int,hashtext($1))`, m.Sub); err != nil {
+// NOW() would be the start of the transaction, before any wait for the machine's lock.
+var now = RawTimestampz("statement_timestamp()")
+
+func inTx(ctx context.Context, db *sql.DB, work func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = work(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func optional(s string) Expression {
+	if s == "" {
+		return NULL
+	}
+	return String(s)
+}
+
+func create(ctx context.Context, db *sql.DB, m machine, r request) (state string, fresh bool, err error) {
+	t := table.Request
+	err = inTx(ctx, db, func(tx *sql.Tx) error {
+		// Only requests that need a card have a deadline.
+		var expires, decided, issued Expression = NULL, NULL, NULL
+		free := Bool(true)
+		if r.Item == "user" {
+			state, issued = "issued", now
+		} else {
+			lock := RawStatement("SELECT pg_advisory_xact_lock(current_schema()::regnamespace::oid::int, hashtext(#machine))", RawArgs{"#machine": m.Sub})
+			if _, err := lock.ExecContext(ctx, tx); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE request SET status='expired' WHERE tenant=$1 AND machine_id=$2
-            AND status='pending' AND expires_at<=statement_timestamp()`, m.Tenant, m.Sub); err != nil {
+			_, err := t.UPDATE().SET(t.Status.SET(String("expired"))).
+				WHERE(t.Tenant.EQ(String(m.Tenant)).AND(t.MachineID.EQ(String(m.Sub))).AND(t.Status.EQ(String("pending"))).AND(t.ExpiresAt.LT_EQ(now))).
+				ExecContext(ctx, tx)
+			if err != nil {
 				return err
 			}
+			allowed := false
+			if r.Item == "unlock" {
+				if allowed, err = hasAllowance(ctx, tx, m, r.Name); err != nil {
+					return err
+				}
+			}
+			if allowed {
+				state, decided = "approved", now
+			} else {
+				state, expires = "pending", now.ADD(INTERVALd(cardLifetime))
+				free = NOT(EXISTS(SELECT(t.ID).FROM(t).WHERE(t.Tenant.EQ(String(m.Tenant)).AND(t.MachineID.EQ(String(m.Sub))).
+					AND(t.ExpiresAt.IS_NOT_NULL()).AND(t.CreatedAt.GT(now.SUB(INTERVAL(10, SECOND)))))))
+			}
 		}
-		err := tx.QueryRow(ctx, `INSERT INTO request(id,tenant,machine_id,machine_name,item,code,status,expires_at,issued_at)
-            SELECT $1,$2,$3,$4,$5::text,NULLIF($6,''),CASE WHEN $5='user' THEN 'issued' ELSE 'pending' END,
-            CASE WHEN $5='operator' THEN statement_timestamp()+interval '2 minutes' END,
-            CASE WHEN $5='user' THEN statement_timestamp() END
-            WHERE $5='user' OR NOT EXISTS (SELECT FROM request WHERE tenant=$2 AND machine_id=$3 AND item='operator'
-            AND created_at>statement_timestamp()-interval '10 seconds')
-            ON CONFLICT DO NOTHING RETURNING status`, r.ID, m.Tenant, m.Sub, m.Name, r.Item, r.Code).Scan(&state)
-		if err == nil {
-			fresh = true
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
+		result, err := t.INSERT(t.ID, t.Tenant, t.MachineID, t.MachineName, t.Item, t.Code, t.Name, t.Program, t.Status, t.ExpiresAt, t.DecidedAt, t.IssuedAt).
+			QUERY(SELECT(UUID(r.ID), String(m.Tenant), String(m.Sub), String(m.Name), String(r.Item), optional(r.Code), optional(r.Name), optional(r.Program),
+				String(state), expires, decided, issued).WHERE(free)).
+			ON_CONFLICT().DO_NOTHING().ExecContext(ctx, tx)
+		if err != nil {
 			return err
 		}
-		var tenant, sub, item, code string
-		err = tx.QueryRow(ctx, `SELECT tenant,machine_id,item,COALESCE(code,''),status FROM request WHERE id=$1`, r.ID).Scan(&tenant, &sub, &item, &code, &state)
-		if errors.Is(err, pgx.ErrNoRows) {
+		if n, err := result.RowsAffected(); err != nil || n == 1 {
+			fresh = err == nil
+			return err
+		}
+		var old model.Request
+		err = SELECT(t.AllColumns).FROM(t).WHERE(t.ID.EQ(UUID(r.ID))).QueryContext(ctx, tx, &old)
+		if errors.Is(err, qrm.ErrNoRows) {
 			return errLimited
 		}
 		if err != nil {
 			return err
 		}
-		if tenant != m.Tenant || sub != m.Sub {
-			return pgx.ErrNoRows
+		if old.Tenant != m.Tenant || old.MachineID != m.Sub {
+			return qrm.ErrNoRows
 		}
-		if item != r.Item || code != r.Code {
+		if old.Item != r.Item || value(old.Code) != r.Code || value(old.Name) != r.Name || value(old.Program) != r.Program {
 			return errConflict
 		}
+		state = old.Status
 		return nil
 	})
 	return
 }
 
-func claim(ctx context.Context, db *pgxpool.Pool, m machine, id uuid.UUID) (string, error) {
-	var state string
-	err := db.QueryRow(ctx, `UPDATE request SET status='issued',issued_at=statement_timestamp()
-            WHERE id=$1 AND tenant=$2 AND machine_id=$3 AND status='approved'
-            AND decided_at+interval '1 minute'>statement_timestamp() RETURNING item`, id, m.Tenant, m.Sub).Scan(&state)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = db.QueryRow(ctx, `SELECT CASE WHEN (status='pending' AND expires_at<=statement_timestamp())
-            OR (status='approved' AND decided_at+interval '1 minute'<=statement_timestamp()) THEN 'expired' ELSE status END
-            FROM request WHERE id=$1 AND tenant=$2 AND machine_id=$3`, id, m.Tenant, m.Sub).Scan(&state)
+func value(s *string) string {
+	if s == nil {
+		return ""
 	}
-	return state, err
+	return *s
+}
+
+// claim spends an approved request for one of the items. An empty name matches any.
+func claim(ctx context.Context, db *sql.DB, m machine, id uuid.UUID, name string, items ...Expression) (string, error) {
+	t := table.Request
+	var r model.Request
+	mine := t.ID.EQ(UUID(id)).AND(t.Tenant.EQ(String(m.Tenant))).AND(t.MachineID.EQ(String(m.Sub))).AND(t.Item.IN(items...))
+	if name != "" {
+		mine = mine.AND(t.Name.EQ(String(name)))
+	}
+	err := inTx(ctx, db, func(tx *sql.Tx) error {
+		err := t.UPDATE().SET(t.Status.SET(String("issued")), t.IssuedAt.SET(now)).
+			WHERE(mine.AND(t.Status.EQ(String("approved"))).AND(t.DecidedAt.ADD(INTERVAL(1, MINUTE)).GT(now))).
+			RETURNING(t.Item, t.Name).QueryContext(ctx, tx, &r)
+		if err != nil || r.Item != "allow" {
+			return err
+		}
+		a := table.Allowance
+		_, err = a.INSERT(a.RequestID, a.Tenant, a.MachineID, a.Name).VALUES(id, m.Tenant, m.Sub, *r.Name).
+			ON_CONFLICT().DO_NOTHING().ExecContext(ctx, tx)
+		return err
+	})
+	if !errors.Is(err, qrm.ErrNoRows) {
+		return r.Item, err
+	}
+	err = SELECT(CASE().WHEN(overdue()).THEN(String("expired")).ELSE(t.Status).AS("request.status")).
+		FROM(t).WHERE(mine).QueryContext(ctx, db, &r)
+	return r.Status, err
+}
+
+func overdue() BoolExpression {
+	t := table.Request
+	return t.Status.EQ(String("pending")).AND(t.ExpiresAt.LT_EQ(now)).
+		OR(t.Status.EQ(String("approved")).AND(t.DecidedAt.ADD(INTERVAL(1, MINUTE)).LT_EQ(now)))
+}
+
+func activeAllowance(m machine, name string) BoolExpression {
+	a := table.Allowance
+	return a.Tenant.EQ(String(m.Tenant)).AND(a.MachineID.EQ(String(m.Sub))).AND(a.Name.EQ(String(name))).AND(a.RevokedAt.IS_NULL())
+}
+
+func hasAllowance(ctx context.Context, tx *sql.Tx, m machine, name string) (bool, error) {
+	a := table.Allowance
+	var found model.Allowance
+	err := SELECT(a.RequestID).FROM(a).WHERE(activeAllowance(m, name)).QueryContext(ctx, tx, &found)
+	if errors.Is(err, qrm.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func revokeAllowance(ctx context.Context, db *sql.DB, m machine, name string) error {
+	a := table.Allowance
+	result, err := a.UPDATE().SET(a.RevokedAt.SET(now)).WHERE(activeAllowance(m, name)).ExecContext(ctx, db)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 1 {
+		return err
+	}
+	return qrm.ErrNoRows
 }

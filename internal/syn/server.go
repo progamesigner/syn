@@ -2,17 +2,24 @@ package syn
 
 import (
 	"context"
+	"crypto/hpke"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
+	. "github.com/go-jet/jet/v2/postgres"
+	"github.com/go-jet/jet/v2/qrm"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/progamesigner/syn/internal/config"
+	"github.com/progamesigner/syn/internal/sealed"
 )
 
 type credential struct {
@@ -21,64 +28,127 @@ type credential struct {
 }
 
 type broker struct {
-	issuer             kubernetes
-	db                 *pgxpool.Pool
-	auth               lofn
-	channel            telegram
-	cluster, namespace string
+	issuer  kubernetes
+	db      *sql.DB
+	auth    lofn
+	channel telegram
+	target  config.Target
+	kid     string
+	key     hpke.PrivateKey
+	routes  *http.ServeMux
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
 	return dec.Decode(out) == nil && dec.Decode(new(any)) == io.EOF
 }
 
 func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != "POST" {
+	b.routes.ServeHTTP(w, r)
+}
+
+func (b *broker) authenticated(next func(context.Context, http.ResponseWriter, *http.Request, machine)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+		defer cancel()
+		m, status := b.auth.authenticate(ctx, r.Header.Get("Authorization"))
+		if status != 0 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+		next(ctx, w, r, m)
+	}
+}
+
+func (b *broker) request(ctx context.Context, w http.ResponseWriter, r *http.Request, m machine) {
+	var req request
+	if !decode(w, r, &req) || !b.accept(m, &req) {
+		http.Error(w, "invalid request", 400)
+		return
+	}
+	state, fresh, err := create(ctx, b.db, m, req)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	if fresh && req.Item == "user" {
+		b.issue(ctx, w, req.ID, "user")
+		return
+	}
+	reply(w, map[string]string{"status": state})
+}
+
+// accept checks a request. For unlock, the name comes from the sealed header, not from the machine.
+func (b *broker) accept(m machine, r *request) bool {
+	if r.ID == uuid.Nil || (r.Item == "user") != (r.Code == "") || r.Item != "user" && !confirmationCode.MatchString(r.Code) {
+		return false
+	}
+	switch r.Item {
+	case "user", "operator":
+		return r.Name == "" && r.Program == "" && r.unlock == unlock{} && slices.Contains(b.target.Roles, r.Item)
+	case "allow":
+		return sealed.ValidName(r.Name) && r.Program == "" && r.unlock == unlock{}
+	case "unlock":
+		h, _, _, err := b.open(m, r.unlock)
+		if err != nil || r.Name != "" || r.Program == "" || len(r.Program) > 255 || strings.ContainsFunc(r.Program, func(c rune) bool { return !unicode.IsPrint(c) }) {
+			return false
+		}
+		r.Name = h.Name
+		return true
+	}
+	return false
+}
+
+func (b *broker) open(m machine, u unlock) (sealed.Header, []byte, hpke.PublicKey, error) {
+	h, err := sealed.ParseHeader(u.Header)
+	if err != nil {
+		return h, nil, nil, err
+	}
+	if h.KID != b.kid || h.Tenant != m.Tenant {
+		return h, nil, nil, errors.New("sealed for another key or tenant")
+	}
+	to, err := sealed.ParsePublicKey(u.PublicKey)
+	if err != nil {
+		return h, nil, nil, err
+	}
+	key, err := sealed.UnwrapKey(b.key, sealed.HeaderInfo(u.Header), u.Key)
+	return h, key, to, err
+}
+
+func (b *broker) collect(ctx context.Context, w http.ResponseWriter, r *http.Request, m machine) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
-	defer cancel()
-	const path = "/v1/requests"
-	var id uuid.UUID
-	if r.URL.Path != path {
-		raw, ok := strings.CutPrefix(r.URL.Path, path+"/")
-		raw, end := strings.CutSuffix(raw, "/credential")
-		var err error
-		id, err = uuid.Parse(raw)
-		if !ok || !end || err != nil {
-			http.NotFound(w, r)
-			return
-		}
-	}
-	m, status := b.auth.authenticate(ctx, r.Header.Get("Authorization"))
-	if status != 0 {
-		http.Error(w, http.StatusText(status), status)
-		return
-	}
-	if r.URL.Path == path {
-		var req request
-		if !decode(w, r, &req) || req.ID == uuid.Nil || !(req.Item == "user" && req.Code == "" || req.Item == "operator" && confirmationCode.MatchString(req.Code)) {
+	var state, name, wrapped string
+	switch r.PathValue("result") {
+	case "credential":
+		state, err = claim(ctx, b.db, m, id, "", String("user"), String("operator"))
+	case "allowance":
+		state, err = claim(ctx, b.db, m, id, "", String("allow"))
+	case "key":
+		var u unlock
+		if !decode(w, r, &u) {
 			http.Error(w, "invalid request", 400)
 			return
 		}
-		state, fresh, err := create(ctx, b.db, m, req)
-		if err != nil {
-			requestError(w, err)
+		h, key, to, openErr := b.open(m, u)
+		if openErr == nil {
+			wrapped, openErr = sealed.WrapKey(to, sealed.RequestInfo(id.String()), key)
+		}
+		if openErr != nil {
+			http.Error(w, "invalid request", 400)
 			return
 		}
-		if fresh && req.Item == "user" {
-			b.issue(ctx, w, req.ID, "user")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": state})
+		name = h.Name
+		state, err = claim(ctx, b.db, m, id, name, String("unlock"))
+	default:
+		http.NotFound(w, r)
 		return
 	}
-	state, err := claim(ctx, b.db, m, id)
 	if err != nil {
 		requestError(w, err)
 		return
@@ -86,6 +156,12 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch state {
 	case "operator":
 		b.issue(ctx, w, id, "operator")
+	case "unlock":
+		slog.Info("sealed file unlocked", "request", id, "machine", m.Sub, "name", name)
+		reply(w, map[string]string{"key": wrapped})
+	case "allow":
+		slog.Info("allowance created", "request", id, "machine", m.Sub)
+		reply(w, map[string]string{"status": "allowed"})
 	case "pending", "approved":
 		w.WriteHeader(202)
 	case "denied":
@@ -97,16 +173,31 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (b *broker) disallow(ctx context.Context, w http.ResponseWriter, r *http.Request, m machine) {
+	name := r.PathValue("name")
+	if err := revokeAllowance(ctx, b.db, m, name); err != nil {
+		requestError(w, err)
+		return
+	}
+	slog.Info("allowance revoked", "machine", m.Sub, "name", name)
+	reply(w, map[string]string{"status": "revoked"})
+}
+
+func reply(w http.ResponseWriter, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(body)
+}
+
 func requestError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, qrm.ErrNoRows):
 		http.Error(w, "not found", 404)
 	case errors.Is(err, errLimited):
 		http.Error(w, err.Error(), 429)
 	case errors.Is(err, errConflict):
 		http.Error(w, err.Error(), 409)
 	default:
-		log.Printf("database request failed: %v", err)
+		slog.Error("database request failed", "error", err)
 		http.Error(w, "database unavailable", 503)
 	}
 }
@@ -118,13 +209,12 @@ func (b *broker) issue(ctx context.Context, w http.ResponseWriter, id uuid.UUID,
 	}
 	c, err := b.issuer.issue(ctx, item, ttl)
 	if err != nil || !valid(c, ttl) {
-		log.Printf("request=%s role=%s result=issuance_failed", id, item)
+		slog.Error("credential issuance failed", "request", id, "role", item)
 		http.Error(w, "credential unavailable", 502)
 		return
 	}
-	log.Printf("request=%s role=%s expires=%s", id, item, c.Expiration.UTC().Format(time.RFC3339))
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(c)
+	slog.Info("credential issued", "request", id, "role", item, "expires", c.Expiration.UTC())
+	reply(w, c)
 }
 
 func valid(c credential, ttl time.Duration) bool {

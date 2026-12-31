@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,6 +17,8 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+
+	"github.com/progamesigner/syn/internal/config"
 )
 
 type lofn struct {
@@ -25,25 +27,25 @@ type lofn struct {
 	signer          jose.Signer
 }
 
-func newLofn(env func(string) string) (lofn, error) {
-	issuer, err := newAPI(env("SYN_ISSUER"), "", "")
+func newLofn(c config.Server) (lofn, error) {
+	issuer, err := newAPI(c.Issuer, "", "")
 	if err != nil {
 		return lofn{}, err
 	}
-	service := env("SYN_URL")
+	service := c.URL
 	if _, err = newAPI(service, "", ""); err != nil {
 		return lofn{}, err
 	}
 	var key jose.JSONWebKey
-	if json.Unmarshal([]byte(env("SYN_PRIVATE_KEY")), &key) != nil {
-		return lofn{}, errors.New("invalid SYN_PRIVATE_KEY")
+	if json.Unmarshal([]byte(c.PrivateKey), &key) != nil {
+		return lofn{}, errors.New("invalid private_key")
 	}
 	k, ok := key.Key.(*ecdsa.PrivateKey)
 	if !ok || !key.Valid() || k.Curve != elliptic.P256() {
 		return lofn{}, errors.New("expected a private P-256 JWK")
 	}
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, new(jose.SignerOptions).WithType("client-authentication+jwt"))
-	return lofn{issuer, service, env("SYN_TENANT"), signer}, err
+	return lofn{issuer, service, c.Targets[0].Tenant, signer}, err
 }
 
 func (l lofn) authenticate(ctx context.Context, header string) (machine, int) {
@@ -57,19 +59,19 @@ func (l lofn) authenticate(ctx context.Context, header string) (machine, int) {
 		"iat": now.Unix(), "exp": now.Add(30 * time.Second).Unix(),
 	}).Serialize()
 	if err != nil {
-		log.Printf("Lofn: sign assertion: %v", err)
+		slog.Error("Lofn: sign assertion", "error", err)
 		return machine{}, 503
 	}
 	form := url.Values{"token": {token}, "client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}, "client_assertion": {assertion}}
 	req, err := http.NewRequestWithContext(ctx, "POST", l.issuer.url+"/oauth/introspect", strings.NewReader(form.Encode()))
 	if err != nil {
-		log.Printf("Lofn: build introspection request: %v", err)
+		slog.Error("Lofn: build introspection request", "error", err)
 		return machine{}, 503
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := l.issuer.client.Do(req)
 	if err != nil {
-		log.Printf("Lofn: introspection: %v", connectionError(err))
+		slog.Error("Lofn: introspection", "error", connectionError(err))
 		return machine{}, 503
 	}
 	defer resp.Body.Close()
@@ -79,20 +81,20 @@ func (l lofn) authenticate(ctx context.Context, header string) (machine, int) {
 		Kind, Scope string
 	}
 	if resp.StatusCode != 200 {
-		log.Printf("Lofn: introspection returned HTTP %d", resp.StatusCode)
+		slog.Error("Lofn: introspection refused", "status", resp.StatusCode)
 		return machine{}, 503
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		log.Printf("Lofn: read introspection response: %v", connectionError(err))
+		slog.Error("Lofn: read introspection response", "error", connectionError(err))
 		return machine{}, 503
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		log.Printf("Lofn: decode introspection response: %v", err)
+		slog.Error("Lofn: decode introspection response", "error", err)
 		return machine{}, 503
 	}
 	if result.Active == nil {
-		log.Print("Lofn: missing active flag")
+		slog.Error("Lofn: missing active flag")
 		return machine{}, 503
 	}
 	if !*result.Active {

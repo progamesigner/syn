@@ -24,11 +24,7 @@ func execCredential(ctx context.Context, a api, role string, out, notice io.Writ
 	if role == "user" {
 		c, err = cachedUser(ctx, a, notice)
 	} else {
-		code := newCode()
-		if _, err = fmt.Fprintf(notice, "syn: confirmation code %s. Approve only the card that shows this code.\n", code); err != nil {
-			return err
-		}
-		c, err = fetch(ctx, a, notice, request{uuid.New(), role, code})
+		c, err = fetchCredential(ctx, a, notice, request{ID: uuid.New(), Item: role, Code: newCode()})
 	}
 	if err != nil {
 		return err
@@ -38,60 +34,81 @@ func execCredential(ctx context.Context, a api, role string, out, notice io.Writ
 	})
 }
 
-func fetch(ctx context.Context, a api, notice io.Writer, r request) (credential, error) {
+func fetchCredential(ctx context.Context, a api, notice io.Writer, r request) (credential, error) {
 	var c credential
-	ctx, cancel := context.WithTimeout(ctx, cardLifetime)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "lofn", "token", a.url)
-	cmd.Stderr = notice
-	raw, err := cmd.Output()
-	if err != nil {
-		return c, fmt.Errorf("lofn token: %w", err)
-	}
-	token := strings.TrimSpace(string(raw))
-	if token == "" || strings.ContainsAny(token, "\r\n") {
-		return c, errors.New("invalid Lofn token")
-	}
-	for {
-		err = a.bearer(ctx, token, http.MethodPost, "/v1/requests", r, &c)
-		if err == nil {
-			break
-		}
-		if r.Item == "user" {
-			return c, err
-		}
-		if err == statusError(429) {
-			return c, errors.New("operator request refused. The confirmation code above is void. Deny any pending card you did not start")
-		}
-		if err = waitForRetry(ctx, err); err != nil {
-			return c, err
-		}
+	if err := fetch(ctx, a, notice, r, "credential", nil, &c); err != nil {
+		return credential{}, err
 	}
 	ttl := time.Hour
 	if r.Item == "operator" {
 		ttl = 30 * time.Minute
-		for {
-			err = a.bearer(ctx, token, http.MethodPost, "/v1/requests/"+r.ID.String()+"/credential", nil, &c)
-			if err == nil {
-				break
-			}
-			switch err {
-			case statusError(403):
-				return c, errors.New("operator access denied")
-			case statusError(410):
-				return c, errors.New("operator request expired")
-			case statusError(409):
-				return c, errors.New("operator request already spent")
-			}
-			if err = waitForRetry(ctx, err); err != nil {
-				return c, err
-			}
-		}
 	}
 	if !valid(c, ttl) {
 		return credential{}, fmt.Errorf("invalid %s credential", r.Item)
 	}
 	return c, nil
+}
+
+func lofnToken(ctx context.Context, url string, notice io.Writer) (string, error) {
+	cmd := exec.CommandContext(ctx, "lofn", "token", url)
+	cmd.Stderr = notice
+	raw, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("lofn token: %w", err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" || strings.ContainsAny(token, "\r\n") {
+		return "", errors.New("invalid Lofn token")
+	}
+	return token, nil
+}
+
+// fetch makes a request and collects its result, which a user request returns at once.
+func fetch(ctx context.Context, a api, notice io.Writer, r request, result string, body, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, cardLifetime)
+	defer cancel()
+	token, err := lofnToken(ctx, a.url, notice)
+	if err != nil {
+		return err
+	}
+	if r.Item == "user" {
+		return a.bearer(ctx, token, http.MethodPost, "/v1/requests", r, out)
+	}
+	var created struct{ Status string }
+	for {
+		err = a.bearer(ctx, token, http.MethodPost, "/v1/requests", r, &created)
+		if err == nil {
+			break
+		}
+		if err == statusError(429) {
+			return fmt.Errorf("%s request refused. Deny any pending card you did not start", r.Item)
+		}
+		if err = waitForRetry(ctx, err); err != nil {
+			return err
+		}
+	}
+	if created.Status == "pending" {
+		if _, err = fmt.Fprintf(notice, "syn: confirmation code %s. Approve only the card that shows this code.\n", r.Code); err != nil {
+			return err
+		}
+	}
+	for {
+		err = a.bearer(ctx, token, http.MethodPost, "/v1/requests/"+r.ID.String()+"/"+result, body, out)
+		if err == nil {
+			return nil
+		}
+		switch err {
+		case statusError(403):
+			return fmt.Errorf("%s request denied", r.Item)
+		case statusError(410):
+			return fmt.Errorf("%s request expired", r.Item)
+		case statusError(409):
+			return fmt.Errorf("%s request already spent", r.Item)
+		}
+		if err = waitForRetry(ctx, err); err != nil {
+			return err
+		}
+	}
 }
 
 func waitForRetry(ctx context.Context, err error) error {
@@ -135,7 +152,7 @@ func cachedUser(ctx context.Context, a api, notice io.Writer) (credential, error
 	if cached && time.Until(c.Expiration) > 5*time.Minute {
 		return c, nil
 	}
-	fresh, err := fetch(ctx, a, notice, request{ID: uuid.New(), Item: "user"})
+	fresh, err := fetchCredential(ctx, a, notice, request{ID: uuid.New(), Item: "user"})
 	if err != nil {
 		if cached && valid(c, time.Hour) {
 			return c, nil

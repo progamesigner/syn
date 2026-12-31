@@ -1,0 +1,13 @@
+{
+  "private_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+  "public_key": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw",
+  "header": {
+    "kid": "example",
+    "tenant": "ten_example",
+    "name": "github",
+    "as": "file",
+    "variable": "GITHUB_TOKEN_FILE"
+  },
+  "content": "synthetic secret\n",
+  "sealed": "syn1.eyJraWQiOiJleGFtcGxlIiwidGVuYW50IjoidGVuX2V4YW1wbGUiLCJuYW1lIjoiZ2l0aHViIiwiYXMiOiJmaWxlIiwidmFyaWFibGUiOiJHSVRIVUJfVE9LRU5fRklMRSJ9.0-uQpXqLuBJK9Jjo0UtWyoHXM0cZ04PWIqF9t2OcCX-esxoW87GROAwIPaTaaiSFxg-l1oNnc3uFE0dDYQQFCISWAcyzWl9CmeVC8yoFDuo.Od2QMSX8y6BqevehxMNRiizwoNC6ac2NeQ99T_uvMUlY3WsG_rsFjAfv81be"
+}

@@ -31,7 +31,7 @@ func start(t *testing.T, b *broker) func() {
 	return stop
 }
 
-func operator() request     { return request{uuid.New(), "operator", "ABC-234"} }
+func operator() request     { return request{ID: uuid.New(), Item: "operator", Code: "ABC-234"} }
 func path(r request) string { return "/v1/requests/" + r.ID.String() + "/credential" }
 
 func TestRestartAndClaimOnce(t *testing.T) {
@@ -47,7 +47,7 @@ func TestRestartAndClaimOnce(t *testing.T) {
 	stop := start(t, f.a)
 	eventually(t, func() bool {
 		var saved bool
-		return f.a.db.QueryRow(t.Context(), "SELECT message_id IS NOT NULL FROM request WHERE id=$1", r.ID).Scan(&saved) == nil && saved
+		return f.a.db.QueryRow("SELECT message_id IS NOT NULL FROM request WHERE id=$1", r.ID).Scan(&saved) == nil && saved
 	})
 	stop()
 	c := f.telegram.card(0)
@@ -101,15 +101,15 @@ func TestLockLoss(t *testing.T) {
 	stop := start(t, f.a)
 	eventually(t, func() bool {
 		var n int
-		return polling.Load() && f.b.db.QueryRow(t.Context(), "SELECT count(message_id) FROM request").Scan(&n) == nil && n == 2
+		return polling.Load() && f.b.db.QueryRow("SELECT count(message_id) FROM request").Scan(&n) == nil && n == 2
 	})
 	start(t, f.b)
 	const locks = ` FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND classid=4294967295 AND locktype='advisory' AND objid=(-current_schema()::regnamespace::oid::bigint)::int::oid AND objsubid=1`
 	eventually(t, func() bool {
 		var idle bool
-		err := f.b.db.QueryRow(t.Context(), `SELECT backend_xmin IS NULL FROM pg_stat_activity
+		err := f.b.db.QueryRow(`SELECT backend_xmin IS NULL FROM pg_stat_activity
  WHERE application_name=current_schema() AND query LIKE 'SELECT pg%advisory_lock(%'
- AND (state='idle' OR wait_event_type='Lock') AND pid NOT IN (SELECT pid`+locks+` AND granted)`).Scan(&idle)
+ AND (state='idle' OR wait_event_type='Lock') AND pid NOT IN (SELECT pid` + locks + ` AND granted)`).Scan(&idle)
 		if err != nil {
 			return false
 		}
@@ -118,7 +118,7 @@ func TestLockLoss(t *testing.T) {
 		}
 		return true
 	})
-	if _, err := f.b.db.Exec(t.Context(), "SELECT pg_terminate_backend(pid)"+locks+" AND granted"); err != nil {
+	if _, err := f.b.db.Exec("SELECT pg_terminate_backend(pid)" + locks + " AND granted"); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, func() bool { return !polling.Load() })
@@ -146,7 +146,7 @@ func TestDeadlinesAndSpentRequest(t *testing.T) {
 			}
 			c := f.telegram.card(0)
 			if scenario == "pending" {
-				if _, err := f.a.db.Exec(ctx, "UPDATE request SET created_at=now()-interval '3 minutes',expires_at=now()-interval '1 minute'"); err != nil {
+				if _, err := f.a.db.Exec("UPDATE request SET created_at=now()-interval '3 minutes',expires_at=now()-interval '1 minute'"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -154,7 +154,7 @@ func TestDeadlinesAndSpentRequest(t *testing.T) {
 			start(t, f.b)
 			eventually(t, func() bool { return len(f.telegram.edited()) == 1 })
 			if scenario == "approved" {
-				if _, err := f.a.db.Exec(ctx, "UPDATE request SET created_at=now()-interval '2 minutes',decided_at=now()-interval '61 seconds' WHERE status='approved'"); err != nil {
+				if _, err := f.a.db.Exec("UPDATE request SET created_at=now()-interval '2 minutes',decided_at=now()-interval '61 seconds' WHERE status='approved'"); err != nil {
 					t.Fatal(err)
 				}
 			}

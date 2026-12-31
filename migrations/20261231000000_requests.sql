@@ -1,3 +1,7 @@
+-- migrate:up
+CREATE TABLE schema_version (version integer PRIMARY KEY);
+INSERT INTO schema_version VALUES (1);
+
 CREATE TABLE request (
     id uuid PRIMARY KEY,
     tenant text NOT NULL CHECK (tenant <> ''),
@@ -33,3 +37,7 @@ CREATE UNIQUE INDEX one_pending ON request (tenant, machine_id) WHERE status = '
 CREATE INDEX last_operator ON request (tenant, machine_id, created_at DESC) WHERE item = 'operator';
 CREATE INDEX active_requests ON request (status) WHERE status IN ('pending', 'approved');
 CREATE INDEX open_cards ON request (id) WHERE message_id IS NOT NULL AND NOT card_closed;
+
+-- migrate:down
+DROP TABLE request;
+DROP TABLE schema_version;

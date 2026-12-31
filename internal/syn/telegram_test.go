@@ -21,6 +21,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/progamesigner/syn/internal/db/syn/public/model"
 )
 
 const (
@@ -292,7 +294,7 @@ func TestCertificateErrorsAreLogged(t *testing.T) {
 			ch.url, ch.client = s.URL, &http.Client{Transport: &http.Transport{TLSClientConfig: config}}
 			b := broker{channel: ch}
 			out := captureLog(t)
-			retry(t.Context(), b.updateCard(t.Context(), pendingCard{}))
+			retry(t.Context(), b.updateCard(t.Context(), model.Request{Item: "operator"}))
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("no reason in %q", out)
 			}

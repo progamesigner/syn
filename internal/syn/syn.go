@@ -1,3 +1,4 @@
+// Package syn is the Syn server and its workstation commands.
 package syn
 
 import (
@@ -7,45 +8,81 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"regexp"
-	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/progamesigner/syn/internal/config"
+	"github.com/progamesigner/syn/internal/sealed"
 )
 
-const saDir = "/var/run/secrets/kubernetes.io/serviceaccount/"
+const (
+	saDir = "/var/run/secrets/kubernetes.io/serviceaccount/"
+	usage = `usage:
+  syn serve
+  syn credential user | operator
+  syn seal [--file VARIABLE | --stdin] NAME
+  syn run NAME -- COMMAND [ARGUMENT...]
+  syn allow NAME
+  syn disallow NAME
+  syn version`
+)
 
-func Run(version string, args []string, out io.Writer) error {
-	if len(args) == 1 && args[0] == "version" {
+func Run(version string, args []string, in io.Reader, out io.Writer) error {
+	ctx := context.Background()
+	switch command := cmp.Or(append(args, "")...); {
+	case command == "version" && len(args) == 1:
 		fmt.Fprintln(out, version)
 		return nil
-	}
-	env := os.Getenv
-	if len(args) == 2 && args[0] == "credential" && (args[1] == "user" || args[1] == "operator") {
-		client, err := newAPI(env("SYN_URL"), "", env("SYN_CA_FILE"))
+	case command == "serve" && len(args) == 1:
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+		return runServer(ctx)
+	case command == "credential" && len(args) == 2 && (args[1] == "user" || args[1] == "operator"):
+		client, err := newAPI(os.Getenv("SYN_URL"), "", os.Getenv("SYN_CA_FILE"))
 		if err != nil {
 			return err
 		}
-		return execCredential(context.Background(), client, args[1], out, os.Stderr)
-	}
-	if len(args) != 1 || args[0] != "serve" {
-		return errors.New("usage: syn serve | syn credential user | syn credential operator | syn version")
-	}
-	for _, k := range []string{"SYN_TLS_CERT_FILE", "SYN_TLS_KEY_FILE"} {
-		if env(k) == "" {
-			return fmt.Errorf("missing %s", k)
+		return execCredential(ctx, client, args[1], out, os.Stderr)
+	case command == "seal" && len(args) == 2:
+		return seal(sealed.Header{As: "env", Name: args[1]}, in, out)
+	case command == "seal" && len(args) == 3 && args[1] == "--stdin":
+		return seal(sealed.Header{As: "stdin", Name: args[2]}, in, out)
+	case command == "seal" && len(args) == 4 && args[1] == "--file":
+		return seal(sealed.Header{As: "file", Variable: args[2], Name: args[3]}, in, out)
+	case command == "run" && len(args) > 3 && args[2] == "--":
+		w, err := newWorkstation(args[1])
+		if err != nil {
+			return err
 		}
+		return w.run(ctx, args[1], args[3:], in, out, os.Stderr)
+	case (command == "allow" || command == "disallow") && len(args) == 2:
+		w, err := newWorkstation(args[1])
+		if err != nil {
+			return err
+		}
+		if command == "allow" {
+			return w.allow(ctx, args[1], os.Stderr)
+		}
+		return w.disallow(ctx, args[1], os.Stderr)
+	}
+	return errors.New(usage)
+}
+
+func runServer(parent context.Context) error {
+	c, err := config.LoadServer(cmp.Or(os.Getenv("SYN_CONFIG_FILE"), "syn.yaml"))
+	if err != nil {
+		return err
 	}
 	k, err := newAPI("https://kubernetes.default.svc", saDir+"token", saDir+"ca.crt")
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	handler, err := newBroker(ctx, env, k)
+	handler, err := newBroker(c, k)
 	if err != nil {
 		return err
 	}
@@ -55,7 +92,7 @@ func Run(version string, args []string, out io.Writer) error {
 	defer func() { cancel(); <-done }()
 	server := http.Server{Addr: ":8443", Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: time.Minute,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-	return serve(&server, func() error { return server.ListenAndServeTLS(env("SYN_TLS_CERT_FILE"), env("SYN_TLS_KEY_FILE")) })
+	return serve(&server, func() error { return server.ListenAndServeTLS(c.TLS.CertFile, c.TLS.KeyFile) })
 }
 
 func serve(server *http.Server, listen func() error) error {
@@ -73,50 +110,39 @@ func serve(server *http.Server, listen func() error) error {
 	}
 }
 
-func newBroker(ctx context.Context, env func(string) string, k api) (*broker, error) {
-	for _, k := range []string{"SYN_CLUSTER", "SYN_DATABASE_URL", "SYN_ISSUER", "SYN_URL", "SYN_TENANT", "SYN_PRIVATE_KEY", "TELEGRAM_TOKEN_FILE", "TELEGRAM_CHAT_ID", "TELEGRAM_USER_ID"} {
-		if env(k) == "" {
-			return nil, fmt.Errorf("missing %s", k)
-		}
-	}
-	accounts, err := namespace(env, "SYN_ACCOUNT_NAMESPACE")
+func newBroker(c config.Server, k api) (*broker, error) {
+	target := c.Targets[0]
+	auth, err := newLofn(c)
 	if err != nil {
 		return nil, err
 	}
-	target, err := namespace(env, "SYN_TARGET_NAMESPACE")
+	channel, err := newTelegram(c)
 	if err != nil {
 		return nil, err
 	}
-	auth, err := newLofn(env)
+	key, err := sealed.ParsePrivateKey(c.Sealing.PrivateKey)
+	if err != nil {
+		return nil, fmt.Errorf("sealing.private_key: %w", err)
+	}
+	db, err := openStore(c.DatabaseURL)
 	if err != nil {
 		return nil, err
 	}
-	channel, err := newTelegram(env)
-	if err != nil {
-		return nil, err
-	}
-	db, err := openStore(ctx, env("SYN_DATABASE_URL"))
-	if err != nil {
-		return nil, err
-	}
-	return &broker{issuer: kubernetes{k, accounts}, auth: auth, db: db, channel: channel, cluster: env("SYN_CLUSTER"), namespace: target}, nil
+	b := &broker{issuer: kubernetes{k, target.AccountNamespace}, auth: auth, db: db, channel: channel, target: target, kid: c.Sealing.KID, key: key}
+	b.routes = http.NewServeMux()
+	b.routes.HandleFunc("POST /v1/requests", b.authenticated(b.request))
+	b.routes.HandleFunc("POST /v1/requests/{id}/{result}", b.authenticated(b.collect))
+	b.routes.HandleFunc("DELETE /v1/allowances/{name}", b.authenticated(b.disallow))
+	return b, nil
 }
 
-func newTelegram(env func(string) string) (telegram, error) {
-	token, err := readKey(env("TELEGRAM_TOKEN_FILE"))
+func newTelegram(c config.Server) (telegram, error) {
+	token, err := readKey(c.Telegram.TokenFile)
 	if err != nil {
 		return telegram{}, err
 	}
 	if !telegramToken.MatchString(token) {
 		return telegram{}, errors.New("invalid Telegram token")
-	}
-	chat, err := strconv.ParseInt(env("TELEGRAM_CHAT_ID"), 10, 64)
-	if err != nil || chat == 0 {
-		return telegram{}, errors.New("invalid TELEGRAM_CHAT_ID")
-	}
-	user, err := strconv.ParseInt(env("TELEGRAM_USER_ID"), 10, 64)
-	if err != nil || user <= 0 {
-		return telegram{}, errors.New("invalid TELEGRAM_USER_ID")
 	}
 	t, err := newAPI(telegramURL, "", "")
 	if err != nil {
@@ -124,15 +150,5 @@ func newTelegram(env func(string) string) (telegram, error) {
 	}
 	// Find a dead connection within sendTimeout, so that the next card or poll uses a new one.
 	t.client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
-	return telegram{url: t.url, token: token, chat: chat, user: user, client: t.client}, nil
-}
-
-var namespaceName = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
-
-func namespace(env func(string) string, name string) (string, error) {
-	ns := cmp.Or(env(name), "default")
-	if len(ns) > 63 || !namespaceName.MatchString(ns) {
-		return "", fmt.Errorf("invalid %s", name)
-	}
-	return ns, nil
+	return telegram{url: t.url, token: token, chat: c.Telegram.ChatID, user: c.Telegram.UserID, client: t.client}, nil
 }

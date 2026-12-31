@@ -1,6 +1,6 @@
 # Syn
 
-Syn issues short-lived credentials for Sleipnir. It grants routine Kubernetes read access automatically and asks the designated operator through a Telegram bot before issuing a maintenance credential.
+Syn issues short-lived credentials for Sleipnir. It grants routine Kubernetes read access automatically and asks the designated operator through a Telegram bot before issuing a maintenance credential. After approval it can also unlock a [sealed file](#use-sealed-files), which holds a fixed token for a service that cannot issue short-lived ones.
 
 The kubectl credential plugin runs `lofn token <SYN_URL>` on the workstation. Syn checks each request and each poll with Lofn at `/oauth/introspect`. It accepts active `instance` tokens for the configured tenant with the `syn` scope. Revoking a machine blocks new requests and collection immediately. Kubernetes credentials already issued remain usable until they expire.
 
@@ -8,11 +8,12 @@ The kubectl credential plugin runs `lofn token <SYN_URL>` on the workstation. Sy
 
 ```sh
 go build -o syn ./cmd/syn
+go generate ./internal/db
 go vet ./...
 go test -race ./...
 ```
 
-Set `SYN_TEST_POSTGRES_URL` to a PostgreSQL 18 URL before running the tests. Use a disposable database where the test role can create schemas. Each test uses its own schema. The database tests fail if the variable is missing. The suite uses fake Lofn, Telegram and Kubernetes endpoints. It runs the compiled plugin with a temporary home directory. With kubectl on PATH, it also exercises both roles through kubectl using a temporary kubeconfig and a local test server.
+Set `SYN_TEST_POSTGRES_URL` to a PostgreSQL 18 URL first. Use a disposable database named `syn` where the test role can create schemas. After adding a migration, `go generate` applies it there and rebuilds the Jet code in `internal/db`. Each test uses its own schema. The database tests fail if the variable is missing. The suite uses fake Lofn, Telegram and Kubernetes endpoints. It runs the compiled plugin with a temporary home directory. With kubectl on PATH, it also exercises both roles through kubectl using a temporary kubeconfig and a local test server.
 
 ## Access policy
 
@@ -21,7 +22,7 @@ Set `SYN_TEST_POSTGRES_URL` to a PostgreSQL 18 URL before running the tests. Use
 | user | 60 minutes | Automatic for an authenticated workstation |
 | operator | 30 minutes | The designated Telegram user must press Approve within two minutes |
 
-For each operator request, compare the confirmation code on stderr with the Telegram card. Check the machine name and ID, cluster, namespace and lifetime before pressing Approve. Syn checks the request ID, chat and Telegram user on every answer. A machine may have one pending operator request and must wait at least 10 seconds between requests. Other machines can request access independently.
+For each operator request, compare the confirmation code on stderr with the Telegram card. Check the machine name and ID, cluster, namespace and lifetime before pressing Approve. Syn checks the request ID, chat and Telegram user on every answer. A machine may have one pending card and must wait at least 10 seconds between requests that need one. Other machines can request access independently.
 
 The plugin posts a random ID, item and confirmation code to `/v1/requests`. A user request returns the credential immediately. For operator access, the plugin retries with the same ID after a disconnect and polls `/v1/requests/{id}/credential` for up to two minutes. Any replica can respond. Pressing Ctrl-C leaves the card open until someone answers or the deadline passes.
 
@@ -33,7 +34,13 @@ Run `syn serve` inside the cluster. The container image is `ghcr.io/progamesigne
 
 The server listens on HTTPS port 8443. Mount the server's service account at the standard Kubernetes path. Grant it `create` on `serviceaccounts/token` for the two target accounts. Provision the `user` and `operator` service accounts and their RBAC separately. Verify effective access before rollout, including that neither account can change Syn or mint credentials.
 
-Create an empty PostgreSQL 18 database for Syn and give its role permission to create tables and indexes. All replicas must use the same database and schema. Syn applies embedded migrations under a lock at startup and retains request history indefinitely. The database stores machine details, approval decisions and timestamps. Keep access tokens and credentials out of proxy logs as well.
+Create an empty PostgreSQL 18 database for Syn and give its role permission to create tables and indexes. All replicas must use the same database and schema. Syn does not change the schema itself. The image includes dbmate, so run it as an init container before `syn serve`:
+
+```sh
+/dbmate --url "$SYN_DATABASE_URL" --migrations-dir /migrations --no-dump-schema --migration-lock migrate
+```
+
+Syn retains request history indefinitely. The database stores machine details, sealed file and program names, approval decisions and timestamps. It never stores secrets or keys. Keep access tokens and credentials out of proxy logs as well.
 
 Register the Syn HTTPS URL as a service with scope `syn` in Lofn. Register the public key that matches Syn's private JWK. Allow Syn to reach Lofn, PostgreSQL, Telegram and the Kubernetes API.
 
@@ -41,26 +48,23 @@ Run multiple replicas with rolling updates. One replica holds a PostgreSQL sessi
 
 Keep node clocks synchronized. Set `terminationGracePeriodSeconds` to at least 170. On SIGTERM or SIGINT, Syn stops accepting connections and waits up to 160 seconds for requests to finish.
 
-| Variable | Value |
-| --- | --- |
-| SYN_CLUSTER | Cluster name to show in the approval |
-| SYN_ACCOUNT_NAMESPACE | Namespace that holds the two service accounts, defaults to `default` |
-| SYN_TARGET_NAMESPACE | Namespace the credentials are for, shown in the approval, defaults to `default` |
-| SYN_URL | Exact HTTPS service URL registered with Lofn, for example `https://syn.example.com` |
-| SYN_ISSUER | Lofn issuer origin, for example `https://auth.example.com` |
-| SYN_TENANT | ID of the only tenant allowed to use this cluster |
-| SYN_PRIVATE_KEY | Private P-256 JWK as JSON for signing ES256 introspection assertions |
-| SYN_DATABASE_URL | PostgreSQL connection URL |
-| SYN_TLS_CERT_FILE, SYN_TLS_KEY_FILE | Server certificate chain and private key paths |
-| TELEGRAM_TOKEN_FILE | Path to the bot token |
-| TELEGRAM_CHAT_ID | Numeric ID of the chat that receives cards |
-| TELEGRAM_USER_ID | Numeric ID of the only user who can answer |
+Syn reads its settings from the YAML file named by `SYN_CONFIG_FILE`, or `syn.yaml` in the working directory. Start from [syn.example.yaml](syn.example.yaml). `${VAR}` in a value is replaced from the environment. An unset variable or an unknown key stops Syn.
 
-The two namespaces can be the same. SYN_TARGET_NAMESPACE only sets the text on the card. RBAC decides what a credential can reach, so bind the accounts' roles in that namespace.
+A target's `namespace` only sets the text on the card. RBAC decides what a credential can reach, so bind the accounts' roles in that namespace.
+
+Create the key pair for sealed files once:
+
+```sh
+openssl genpkey -algorithm X25519 -outform DER -out key.der
+tail -c 32 key.der | basenc --base64url | tr -d =
+openssl pkey -inform DER -in key.der -pubout -outform DER | tail -c 32 | basenc --base64url | tr -d =
+```
+
+The second command prints the private key for `sealing.private_key` and the third prints the public key for workstations. Back up the private key, then delete `key.der`. If you lose the private key, no sealed file can be opened again.
 
 Create a bot for Syn alone and add it to the chat. Syn reads button presses with `getUpdates`, so the bot must have no webhook and no other program may poll it. Keep its `callback_query_mode` at `default`.
 
-Keep the bot token and Kubernetes credentials on the server. Supply `SYN_DATABASE_URL`, `SYN_PRIVATE_KEY`, `SYN_ISSUER` and `SYN_TENANT` from a Secret and `SYN_URL` from a ConfigMap. Restart Syn after rotating the bot token.
+Keep the bot token and Kubernetes credentials on the server. Supply `SYN_DATABASE_URL`, `SYN_PRIVATE_KEY` and `SYN_SEALING_KEY` from a Secret and the YAML file from a ConfigMap. Restart Syn after rotating the bot token.
 
 ## Configure kubectl
 
@@ -110,9 +114,50 @@ kubectl --context operator auth can-i create pods/exec
 
 Run the credential command through kubectl. Its standard output contains a live token.
 
-## Upgrade from v0.3.0
+## Use sealed files
 
-After every workstation has enrolled with Lofn, remove `SYN_CLIENT_KEY_FILE` and its volume mount from the Deployment. Deploy Syn v0.3.1, then delete the old key, the `syn-approval` Lease and its Role.
+Enroll the machine as described above. Then write a YAML file and set `SYN_CONFIG_FILE` to its path. There is no default path, because the file names a command to run.
+
+```yaml
+url: https://syn.example.org
+# ca_file: /path/to/ca.pem
+public_key: <Syn's public key>
+kid: "2026"
+tenant: ten_example
+# Syn adds the file's name as the last argument and reads the sealed file from standard output.
+fetch: [my-storage, get]
+```
+
+Get the public key from whoever runs Syn, not from the storage service.
+
+Seal a secret from standard input and store the output wherever `fetch` can find it. Sealing works offline.
+
+| Command | What the program receives |
+| --- | --- |
+| `syn seal NAME` | Environment variables, from `NAME=value` lines |
+| `syn seal --file VARIABLE NAME` | A temporary file, with its path in the variable |
+| `syn seal --stdin NAME` | The content on standard input |
+
+```sh
+syn seal github < github.env | my-storage put github
+syn run github -- gh repo list
+```
+
+`syn run` asks for approval in Telegram, starts the program and exits with its exit code. The card shows the name, the machine and the program that the machine reported. Syn receives the file's header and sealed key, never the encrypted content. The temporary file is in `/dev/shm` where that exists and is removed when the program ends.
+
+`syn allow NAME` asks once, then lets this machine unlock that name without a card. `syn disallow NAME` ends that.
+
+Deleting a stored file does not revoke it, because a machine may have kept a copy. Run `syn disallow` on each machine that has an allowance and replace the token itself. An allowance covers any program on that machine, so only seal tokens that are limited and easy to revoke.
+
+## Upgrade from v0.3.1
+
+The first migration is the v0.3.1 schema. Mark it as applied once, before the first rollout:
+
+```sh
+psql "$SYN_DATABASE_URL" -c "CREATE TABLE schema_migrations (version varchar PRIMARY KEY); INSERT INTO schema_migrations VALUES ('20261231000000')"
+```
+
+Move the server's settings from environment variables to the YAML file. v0.3.1 replicas keep working during the rollout. Use `syn run` and `syn allow` only after the last one has stopped, because v0.3.1 would describe them as operator access on the card. Installed kubeconfigs need no change.
 
 ## License
 

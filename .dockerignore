@@ -6,5 +6,7 @@
 !cmd/**
 !internal
 !internal/**
+!migrations
+!migrations/**
 
 !LICENSE

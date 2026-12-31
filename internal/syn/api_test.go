@@ -87,8 +87,7 @@ func overPipes(t *testing.T, client *http.Client, h http.HandlerFunc) *[]*lossyC
 
 func TestDeadTelegramConnectionIsReplaced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		env := settings(t)
-		ch, err := newTelegram(func(k string) string { return env[k] })
+		ch, err := newTelegram(settings(t))
 		if err != nil {
 			t.Fatal(err)
 		}

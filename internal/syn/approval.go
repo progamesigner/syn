@@ -3,16 +3,20 @@ package syn
 import (
 	"context"
 	"crypto/rand"
+	"database/sql/driver"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	. "github.com/go-jet/jet/v2/postgres"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
+
+	"github.com/progamesigner/syn/internal/db/syn/public/model"
+	"github.com/progamesigner/syn/internal/db/syn/public/table"
 )
 
 const (
@@ -36,7 +40,7 @@ func (b *broker) runTelegram(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		log.Printf("Telegram session ended: %v", err)
+		slog.Error("Telegram session ended", "error", err)
 		select {
 		case <-ctx.Done():
 			return
@@ -46,14 +50,15 @@ func (b *broker) runTelegram(ctx context.Context) {
 }
 
 func (b *broker) lead(parent context.Context) error {
-	conn, err := pgx.ConnectConfig(parent, b.db.Config().ConnConfig)
+	conn, err := b.db.Conn(parent)
 	if err != nil {
 		return err
 	}
-	defer conn.Close(context.Background())
+	// Close alone would return the connection to the pool with the lock still held.
+	defer conn.Raw(func(any) error { return driver.ErrBadConn })
 	for {
 		var acquired bool
-		if err = conn.QueryRow(parent, "SELECT pg_try_advisory_lock(-current_schema()::regnamespace::oid::bigint)").Scan(&acquired); err != nil {
+		if err = conn.QueryRowContext(parent, "SELECT pg_try_advisory_lock(-current_schema()::regnamespace::oid::bigint)").Scan(&acquired); err != nil {
 			return err
 		}
 		if acquired {
@@ -67,16 +72,15 @@ func (b *broker) lead(parent context.Context) error {
 	workers.Go(func() { b.cards(ctx) })
 	defer workers.Wait()
 	defer cancel()
-	// Read the lock socket even while Telegram is holding a long poll.
+	// Check the lock's connection even while Telegram is holding a long poll.
 	for {
-		wait, stop := context.WithTimeout(ctx, time.Second)
-		_, err = conn.WaitForNotification(wait)
-		stop()
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-			return err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
 		}
 		ping, stop := context.WithTimeout(ctx, time.Second)
-		err = conn.Ping(ping)
+		err = conn.PingContext(ping)
 		stop()
 		if err != nil {
 			return err
@@ -87,7 +91,7 @@ func (b *broker) lead(parent context.Context) error {
 func retry(ctx context.Context, err error) {
 	delay := pollRetry
 	if err != nil && ctx.Err() == nil {
-		log.Printf("Telegram: %v", err)
+		slog.Error("Telegram", "error", err)
 		var limited rateLimit
 		if errors.As(err, &limited) {
 			delay = max(delay, time.Duration(limited)*time.Second)
@@ -132,18 +136,14 @@ func (b *broker) answer(ctx context.Context, u telegramUpdate) error {
 	if action == "approve" {
 		state = "approved"
 	}
-	_, err = b.db.Exec(ctx, `UPDATE request SET status=$1, decided_at=statement_timestamp(), decided_by=$2
-   WHERE id=$3 AND tenant=$4 AND status='pending' AND expires_at>statement_timestamp()`, state, p.From.ID, id, b.auth.tenant)
+	t := table.Request
+	_, err = t.UPDATE().SET(t.Status.SET(String(state)), t.DecidedAt.SET(now), t.DecidedBy.SET(Int64(p.From.ID))).
+		WHERE(t.ID.EQ(UUID(id)).AND(t.Tenant.EQ(String(b.auth.tenant))).AND(t.Status.EQ(String("pending"))).AND(t.ExpiresAt.GT(now))).
+		ExecContext(ctx, b.db)
 	if err == nil {
 		b.channel.acknowledge(ctx, p.ID)
 	}
 	return err
-}
-
-type pendingCard struct {
-	ID                          uuid.UUID
-	Name, Machine, Code, Status string
-	Message                     int64
 }
 
 func (b *broker) cards(ctx context.Context) {
@@ -153,19 +153,16 @@ func (b *broker) cards(ctx context.Context) {
 }
 
 func (b *broker) refresh(ctx context.Context) error {
-	if _, err := b.db.Exec(ctx, `UPDATE request SET status='expired'
-   WHERE (status='pending' AND expires_at<=statement_timestamp())
-      OR (status='approved' AND decided_at+interval '1 minute'<=statement_timestamp())`); err != nil {
+	t := table.Request
+	if _, err := t.UPDATE().SET(t.Status.SET(String("expired"))).WHERE(overdue()).ExecContext(ctx, b.db); err != nil {
 		return err
 	}
-	rows, err := b.db.Query(ctx, `SELECT id,machine_name,machine_id,code,status,COALESCE(message_id,0)
-   FROM request WHERE tenant=$1 AND ((status='pending' AND message_id IS NULL)
-      OR (status<>'pending' AND message_id IS NOT NULL AND NOT card_closed))
-   ORDER BY created_at`, b.auth.tenant)
-	if err != nil {
-		return err
-	}
-	cards, err := pgx.CollectRows(rows, pgx.RowToStructByPos[pendingCard])
+	var cards []model.Request
+	err := SELECT(t.AllColumns).FROM(t).
+		WHERE(t.Tenant.EQ(String(b.auth.tenant)).AND(
+			t.Status.EQ(String("pending")).AND(t.MessageID.IS_NULL()).
+				OR(t.Status.NOT_EQ(String("pending")).AND(t.MessageID.IS_NOT_NULL()).AND(NOT(t.CardClosed))))).
+		ORDER_BY(t.CreatedAt).QueryContext(ctx, b.db, &cards)
 	if err != nil {
 		return err
 	}
@@ -182,24 +179,39 @@ func (b *broker) refresh(ctx context.Context) error {
 	return last
 }
 
-func (b *broker) updateCard(ctx context.Context, r pendingCard) error {
-	c := card{r.ID.String(), fmt.Sprintf("Code %s. Approve only if your terminal shows this code. Grant machine %q (%s) operator access to Kubernetes %s in namespace %s for 30 minutes? Request %s", r.Code, r.Name, r.Machine, b.cluster, b.namespace, r.ID)}
-	if r.Message == 0 {
+func (b *broker) prompt(r model.Request) string {
+	who := fmt.Sprintf("machine %q (%s)", r.MachineName, r.MachineID)
+	var what string
+	switch r.Item {
+	case "operator":
+		what = fmt.Sprintf("Grant %s operator access to Kubernetes %s in namespace %s for 30 minutes?", who, b.target.Name, b.target.Namespace)
+	case "unlock":
+		what = fmt.Sprintf("Let %s open sealed file %s once for program %q?", who, value(r.Name), value(r.Program))
+	case "allow":
+		what = fmt.Sprintf("Let %s always open sealed file %s for any program, without asking again?", who, value(r.Name))
+	}
+	return fmt.Sprintf("Code %s. Approve only if your terminal shows this code. %s Request %s", value(r.Code), what, r.ID)
+}
+
+func (b *broker) updateCard(ctx context.Context, r model.Request) error {
+	t := table.Request
+	c := card{r.ID.String(), b.prompt(r)}
+	if r.MessageID == nil {
 		send, cancel := context.WithTimeout(ctx, sendTimeout)
 		defer cancel()
 		message, err := b.channel.notify(send, c)
 		if err != nil {
 			return err
 		}
-		_, err = b.db.Exec(ctx, "UPDATE request SET message_id=$1 WHERE id=$2 AND message_id IS NULL", message, r.ID)
+		_, err = t.UPDATE().SET(t.MessageID.SET(Int64(message))).WHERE(t.ID.EQ(UUID(r.ID)).AND(t.MessageID.IS_NULL())).ExecContext(ctx, b.db)
 		return err
 	}
 	outcome := map[string]string{"issued": "Approved", "approved": "Approved", "denied": "Denied", "expired": "Expired"}[r.Status]
 	edit, cancel := context.WithTimeout(ctx, closeTimeout)
 	defer cancel()
-	if err := b.channel.close(edit, c, r.Message, outcome); err != nil && err != statusError(400) {
+	if err := b.channel.close(edit, c, *r.MessageID, outcome); err != nil && err != statusError(400) {
 		return err
 	}
-	_, err := b.db.Exec(ctx, "UPDATE request SET card_closed=true WHERE id=$1 AND NOT card_closed", r.ID)
+	_, err := t.UPDATE().SET(t.CardClosed.SET(Bool(true))).WHERE(t.ID.EQ(UUID(r.ID)).AND(NOT(t.CardClosed))).ExecContext(ctx, b.db)
 	return err
 }

@@ -12,9 +12,12 @@ RUN mkdir /out/licenses/go && cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PA
 RUN go mod vendor -o /tmp/vendor && cd /tmp/vendor \
  && find . -type f \( -name 'LICEN[CS]E*' -o -name 'COPYING*' -o -name 'NOTICE*' -o -name 'PATENTS*' \) -exec cp --parents {} /out/licenses/ \;
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=v$(cat VERSION)" -o /out/syn ./cmd/syn
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/dbmate github.com/amacneil/dbmate/v2
 
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /out/syn /syn
+COPY --from=build /out/dbmate /dbmate
+COPY migrations /migrations
 COPY --from=build /out/licenses /licenses
 # Kubernetes can only verify runAsNonRoot against a numeric user.
 USER 65532:65532

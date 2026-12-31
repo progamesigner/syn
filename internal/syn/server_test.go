@@ -6,11 +6,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"log"
 	"sync"
 
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +23,9 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/google/uuid"
+
+	"github.com/progamesigner/syn/internal/config"
+	"github.com/progamesigner/syn/internal/sealed"
 )
 
 func keyFile(t *testing.T, key string) string {
@@ -39,7 +42,7 @@ func memoryAPI(t *testing.T, h http.Handler) api {
 	return api{"https://api.test", keyFile(t, "test-key"), &http.Client{Transport: memory{h}}}
 }
 
-func settings(t *testing.T) map[string]string {
+func settings(t *testing.T) config.Server {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -48,31 +51,30 @@ func settings(t *testing.T) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return map[string]string{
-		"SYN_PRIVATE_KEY": string(raw), "SYN_TENANT": "tenant", "SYN_DATABASE_URL": "invalid", "SYN_ISSUER": "https://auth.example.com", "SYN_URL": "https://syn.example.com",
-		"SYN_CLUSTER": "dev", "SYN_ACCOUNT_NAMESPACE": "accounts", "SYN_TARGET_NAMESPACE": "workloads",
-		"TELEGRAM_TOKEN_FILE": keyFile(t, testToken), "TELEGRAM_CHAT_ID": "-1001234567890", "TELEGRAM_USER_ID": "4242",
+	once, err := sealed.NewKey()
+	if err != nil {
+		t.Fatal(err)
 	}
+	sealing, err := once.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := config.Server{URL: "https://syn.example.com", Issuer: "https://auth.example.com", PrivateKey: string(raw), DatabaseURL: "invalid",
+		Targets: []config.Target{{Tenant: "tenant", Kind: "kubernetes", Name: "dev", AccountNamespace: "accounts", Namespace: "workloads", Roles: []string{"user", "operator"}}}}
+	c.Telegram.TokenFile, c.Telegram.ChatID, c.Telegram.UserID = keyFile(t, testToken), testChat, testUser
+	c.Sealing.KID, c.Sealing.PrivateKey = "test", base64.RawURLEncoding.EncodeToString(sealing)
+	return c
 }
 
 func TestConfiguration(t *testing.T) {
-	for name, change := range map[string]map[string]string{
-		"no tenant":             {"SYN_TENANT": ""},
-		"invalid JWK":           {"SYN_PRIVATE_KEY": "{}"},
-		"no cluster":            {"SYN_CLUSTER": ""},
-		"no chat":               {"TELEGRAM_CHAT_ID": ""},
-		"chat name":             {"TELEGRAM_CHAT_ID": "@group"},
-		"zero chat":             {"TELEGRAM_CHAT_ID": "0"},
-		"no user":               {"TELEGRAM_USER_ID": ""},
-		"user is a chat":        {"TELEGRAM_USER_ID": "-4242"},
-		"no token":              {"TELEGRAM_TOKEN_FILE": ""},
-		"malformed token":       {"TELEGRAM_TOKEN_FILE": keyFile(t, testToken+"/../x")},
-		"bad account namespace": {"SYN_ACCOUNT_NAMESPACE": "a/b"},
-		"bad target namespace":  {"SYN_TARGET_NAMESPACE": "a b"},
+	for name, change := range map[string]func(*config.Server){
+		"invalid JWK":         func(c *config.Server) { c.PrivateKey = "{}" },
+		"malformed token":     func(c *config.Server) { c.Telegram.TokenFile = keyFile(t, testToken+"/../x") },
+		"invalid sealing key": func(c *config.Server) { c.Sealing.PrivateKey = "short" },
 	} {
-		env := settings(t)
-		maps.Copy(env, change)
-		if _, err := newBroker(t.Context(), func(k string) string { return env[k] }, api{}); err == nil || strings.Contains(err.Error(), "synthetic-token") {
+		c := settings(t)
+		change(&c)
+		if _, err := newBroker(c, api{}); err == nil || strings.Contains(err.Error(), "synthetic-token") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -103,23 +105,23 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	f := &fixture{telegram: newFakeTelegram(t)}
-	env := settings(t)
-	env["SYN_DATABASE_URL"] = testDatabase(t)
+	c := settings(t)
+	c.DatabaseURL = testDatabase(t)
 	var key jose.JSONWebKey
-	if err := json.Unmarshal([]byte(env["SYN_PRIVATE_KEY"]), &key); err != nil {
+	if err := json.Unmarshal([]byte(c.PrivateKey), &key); err != nil {
 		t.Fatal(err)
 	}
 	var seen sync.Map
 	auth := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, err := jwt.ParseSigned(r.FormValue("client_assertion"), []jose.SignatureAlgorithm{jose.ES256})
-		var c jwt.Claims
-		if r.Method != "POST" || r.URL.Path != "/oauth/introspect" || r.FormValue("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" || err != nil || token.Claims(key.Public(), &c) != nil ||
-			c.Issuer != env["SYN_URL"] || c.Subject != c.Issuer || !c.Audience.Contains(env["SYN_ISSUER"]) || c.ID == "" || c.Expiry.Time().Sub(c.IssuedAt.Time()) != 30*time.Second {
+		var claimed jwt.Claims
+		if r.Method != "POST" || r.URL.Path != "/oauth/introspect" || r.FormValue("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" || err != nil || token.Claims(key.Public(), &claimed) != nil ||
+			claimed.Issuer != c.URL || claimed.Subject != claimed.Issuer || !claimed.Audience.Contains(c.Issuer) || claimed.ID == "" || claimed.Expiry.Time().Sub(claimed.IssuedAt.Time()) != 30*time.Second {
 			t.Error("bad assertion")
 			w.WriteHeader(401)
 			return
 		}
-		if _, dup := seen.LoadOrStore(c.ID, true); dup {
+		if _, dup := seen.LoadOrStore(claimed.ID, true); dup {
 			t.Error("reused assertion")
 		}
 		id := r.FormValue("token")
@@ -164,11 +166,11 @@ func setup(t *testing.T) *fixture {
 		json.NewEncoder(w).Encode(map[string]any{"status": credential{"secret-credential", time.Now().Add(time.Duration(body.Spec.ExpirationSeconds) * time.Second)}})
 	}))
 	replica := func() *broker {
-		b, err := newBroker(t.Context(), func(k string) string { return env[k] }, k)
+		b, err := newBroker(c, k)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(b.db.Close)
+		t.Cleanup(func() { b.db.Close() })
 		b.channel = f.telegram.channel()
 		b.auth.issuer.client.Transport = memory{auth}
 		return b
@@ -215,7 +217,7 @@ func TestIdentity(t *testing.T) {
 		t.Fatal("unexpected issuance")
 	}
 	var dump string
-	if err := f.a.db.QueryRow(context.Background(), "SELECT json_agg(request)::text FROM request").Scan(&dump); err != nil {
+	if err := f.a.db.QueryRow("SELECT json_agg(request)::text FROM request").Scan(&dump); err != nil {
 		t.Fatal(err)
 	}
 	for _, secret := range []string{"secret-credential", "access-a", "access-b", "test-key", testToken, "client_assertion"} {

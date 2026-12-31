@@ -12,7 +12,7 @@ import (
 
 func TestVersion(t *testing.T) {
 	var out bytes.Buffer
-	if err := Run("dev", []string{"version"}, &out); err != nil || out.String() != "dev\n" {
+	if err := Run("dev", []string{"version"}, nil, &out); err != nil || out.String() != "dev\n" {
 		t.Fatalf("version %q: %v", out.String(), err)
 	}
 }

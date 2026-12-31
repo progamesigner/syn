@@ -1,7 +1,8 @@
 package main
 
 import (
-	"log"
+	"errors"
+	"log/slog"
 	"os"
 
 	"github.com/progamesigner/syn/internal/syn"
@@ -10,7 +11,12 @@ import (
 var version = "dev"
 
 func main() {
-	if err := syn.Run(version, os.Args[1:], os.Stdout); err != nil {
-		log.Fatal(err)
+	err := syn.Run(version, os.Args[1:], os.Stdin, os.Stdout)
+	if code, ok := errors.AsType[syn.ExitCode](err); ok {
+		os.Exit(int(code))
+	}
+	if err != nil {
+		slog.Error(err.Error())
+		os.Exit(1)
 	}
 }
