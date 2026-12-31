@@ -16,7 +16,7 @@ import (
 func testDatabase(t *testing.T) string {
 	raw := os.Getenv("SYN_TEST_POSTGRES_URL")
 	if raw == "" {
-		t.Skip("set SYN_TEST_POSTGRES_URL for PostgreSQL tests")
+		t.Fatal("set SYN_TEST_POSTGRES_URL for PostgreSQL tests")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -39,6 +39,7 @@ func testDatabase(t *testing.T) string {
 	})
 	q := u.Query()
 	q.Set("search_path", schema)
+	q.Set("application_name", schema)
 	u.RawQuery = q.Encode()
 	return u.String()
 }

@@ -51,8 +51,15 @@ func (b *broker) lead(parent context.Context) error {
 		return err
 	}
 	defer conn.Close(context.Background())
-	if _, err = conn.Exec(parent, "SELECT pg_advisory_lock(-current_schema()::regnamespace::oid::bigint)"); err != nil {
-		return err
+	for {
+		var acquired bool
+		if err = conn.QueryRow(parent, "SELECT pg_try_advisory_lock(-current_schema()::regnamespace::oid::bigint)").Scan(&acquired); err != nil {
+			return err
+		}
+		if acquired {
+			break
+		}
+		retry(parent, nil)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup

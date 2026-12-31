@@ -12,7 +12,7 @@ go vet ./...
 go test -race ./...
 ```
 
-Set `SYN_TEST_POSTGRES_URL` to a PostgreSQL 18 URL before running the tests. Use a disposable database where the test role can create schemas. Each test uses its own schema. Without this variable the database tests are skipped. The suite uses fake Lofn, Telegram and Kubernetes endpoints. It runs the compiled plugin with a temporary home directory.
+Set `SYN_TEST_POSTGRES_URL` to a PostgreSQL 18 URL before running the tests. Use a disposable database where the test role can create schemas. Each test uses its own schema. The database tests fail if the variable is missing. The suite uses fake Lofn, Telegram and Kubernetes endpoints. It runs the compiled plugin with a temporary home directory. With kubectl on PATH, it also exercises both roles through kubectl using a temporary kubeconfig and a local test server.
 
 ## Access policy
 

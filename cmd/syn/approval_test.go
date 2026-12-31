@@ -106,8 +106,17 @@ func TestLockLoss(t *testing.T) {
 	start(t, f.b)
 	const locks = ` FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND classid=4294967295 AND locktype='advisory' AND objid=(-current_schema()::regnamespace::oid::bigint)::int::oid AND objsubid=1`
 	eventually(t, func() bool {
-		var waiting bool
-		return f.b.db.QueryRow(t.Context(), "SELECT EXISTS (SELECT"+locks+" AND NOT granted)").Scan(&waiting) == nil && waiting
+		var idle bool
+		err := f.b.db.QueryRow(t.Context(), `SELECT backend_xmin IS NULL FROM pg_stat_activity
+ WHERE application_name=current_schema() AND query LIKE 'SELECT pg%advisory_lock(%'
+ AND (state='idle' OR wait_event_type='Lock') AND pid NOT IN (SELECT pid`+locks+` AND granted)`).Scan(&idle)
+		if err != nil {
+			return false
+		}
+		if !idle {
+			t.Fatal("standby holds a snapshot")
+		}
+		return true
 	})
 	if _, err := f.b.db.Exec(t.Context(), "SELECT pg_terminate_backend(pid)"+locks+" AND granted"); err != nil {
 		t.Fatal(err)
