@@ -49,7 +49,9 @@ func execCredential(ctx context.Context, a api, name string, out, notice io.Writ
 
 func fetchCredential(ctx context.Context, a api, notice io.Writer, r request) (credential, error) {
 	var c credential
-	if err := fetch(ctx, a, notice, r, "credential", nil, &c); err != nil {
+	if err := fetch(ctx, a, notice, r, "credential", nil, &c); err == statusError(400) {
+		return credential{}, fmt.Errorf("this tenant has no such target or role. Name a target, such as remote/%s", r.Item)
+	} else if err != nil {
 		return credential{}, err
 	}
 	if !valid(c) {
@@ -112,7 +114,7 @@ func fetch(ctx context.Context, a api, notice io.Writer, r request, result strin
 			return errUnregistered
 		}
 		if err == statusError(429) {
-			return fmt.Errorf("%s request refused. Deny any pending card you did not start", r.Item)
+			return fmt.Errorf("%s request refused. Deny any pending card you did not start, or wait 10 seconds and try again", r.Item)
 		}
 		if err = waitForRetry(ctx, err); err != nil {
 			return err
@@ -151,7 +153,7 @@ func waitForRetry(ctx context.Context, err error) error {
 	}
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return errors.New("no answer within two minutes")
 	case <-time.After(time.Second):
 		return nil
 	}

@@ -303,4 +303,7 @@ func TestPollAfterLofnFailure(t *testing.T) {
 	if err := <-done; err != nil || calls < 3 || f.issued.Load() != 1 {
 		t.Fatalf("polls after creation: %d, issued: %d, error: %v", calls-1, f.issued.Load(), err)
 	}
+	if err := execCredential(t.Context(), a, "missing/operator", io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "such as remote/operator") {
+		t.Errorf("unknown target: %v", err)
+	}
 }

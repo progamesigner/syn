@@ -15,6 +15,10 @@ func TestVersion(t *testing.T) {
 	if err := Run("dev", []string{"version"}, nil, &out); err != nil || out.String() != "dev\n" {
 		t.Fatalf("version %q: %v", out.String(), err)
 	}
+	out.Reset()
+	if err := Run("dev", []string{"--help"}, nil, &out); err != nil || out.String() != usage+"\n" {
+		t.Fatalf("help %q: %v", out.String(), err)
+	}
 }
 
 func TestShutdownDrainsRequests(t *testing.T) {

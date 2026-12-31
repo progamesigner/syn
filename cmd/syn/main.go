@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -16,7 +17,11 @@ func main() {
 		os.Exit(int(code))
 	}
 	if err != nil {
-		slog.Error(err.Error())
+		if len(os.Args) == 2 && os.Args[1] == "serve" {
+			slog.Error(err.Error())
+		} else {
+			fmt.Fprintln(os.Stderr, "syn:", err)
+		}
 		os.Exit(1)
 	}
 }

@@ -33,11 +33,20 @@ const (
   syn version`
 )
 
-func Run(version string, args []string, in io.Reader, out io.Writer) error {
+func Run(version string, args []string, in io.Reader, out io.Writer) (err error) {
+	defer func() {
+		var status statusError
+		if errors.As(err, &status) && (status == 401 || status == 403) {
+			err = fmt.Errorf("%w: check this machine and its services in Lofn", err)
+		}
+	}()
 	ctx := context.Background()
 	switch command := cmp.Or(append(args, "")...); {
 	case command == "version" && len(args) == 1:
 		fmt.Fprintln(out, version)
+		return nil
+	case command == "--help" && len(args) == 1:
+		fmt.Fprintln(out, usage)
 		return nil
 	case command == "serve" && len(args) == 1:
 		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
