@@ -41,7 +41,11 @@ func Run(version string, args []string, in io.Reader, out io.Writer) error {
 		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 		return runServer(ctx)
 	case command == "credential" && len(args) == 2 && (args[1] == "user" || args[1] == "operator"):
-		client, err := newAPI(os.Getenv("SYN_URL"), "", os.Getenv("SYN_CA_FILE"))
+		ca, err := workstationFile("SYN_CA_FILE", "ca.crt")
+		if err != nil {
+			return err
+		}
+		client, err := newAPI(os.Getenv("SYN_URL"), "", ca)
 		if err != nil {
 			return err
 		}

@@ -68,21 +68,29 @@ Keep the bot token and Kubernetes credentials on the server. Supply `SYN_DATABAS
 
 ## Configure kubectl
 
-Download the binary for the workstation from [GitHub Releases](https://github.com/progamesigner/syn/releases). The files are named `syn_<version>_<os>_<arch>`, with `SHA256SUMS` beside them. Rename yours to `syn`, run `chmod +x syn` and put it on PATH. `syn version` prints the version, or `dev` for a binary built with plain `go build`.
+Download the binary for the workstation from [GitHub Releases](https://github.com/progamesigner/syn/releases). Choose Linux or macOS (amd64 or arm64) or Windows (amd64). Check the file against `SHA256SUMS`. On Linux and macOS, rename it to `syn` and run `chmod +x syn`. On Windows, rename it to `syn.exe`. Put both Syn and Lofn on PATH.
 
-Install `lofn` on PATH. In Lofn, choose the allowed tenant, name this machine and select Syn. Set the following variables in the workstation environment so kubectl inherits them. Use the server's exact `SYN_URL`. Set `SYN_CA_FILE` if Syn uses a private CA.
+In Lofn, choose the tenant, name this machine and select Syn. Enroll it with the following commands on Linux or macOS.
 
 ```sh
-export SYN_URL=https://syn.example.com
-export LOFN_ISSUER=https://auth.example.com
-export LOFN_MACHINE_FILE="$HOME/.kube/syn/machine.json"
 mkdir -p -m 0700 "$HOME/.kube/syn"
+LOFN_ISSUER=https://auth.example.org LOFN_MACHINE_FILE="$HOME/.kube/syn/machine.json" lofn enroll
+```
+
+On Windows, use PowerShell.
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME/.kube/syn"
+$env:LOFN_ISSUER = "https://auth.example.org"
+$env:LOFN_MACHINE_FILE = "$HOME/.kube/syn/machine.json"
 lofn enroll
 ```
 
-Paste the enrollment code within ten minutes. Enroll each machine separately. Keep `~/.kube/syn/` on persistent storage accessible only to its owner. Syn creates this directory with mode `0700` and writes the user credential atomically to a `user-*.json` file with mode `0600`. Concurrent processes share the cache. Syn refreshes it when five minutes remain and can use the old credential until expiry if refresh fails. Each operator invocation requires a new approval and leaves no credential on disk.
+If Syn uses a private CA, save its PEM bundle as `~/.kube/syn/ca.crt`. The plugin checks this directory for `machine.json` and `ca.crt` before falling back to Lofn's default identity and the system CA store. `LOFN_MACHINE_FILE` and `SYN_CA_FILE` override these paths.
 
-Merge the following entries into your kubeconfig. Replace `my-cluster` with the existing cluster entry. Keep the ordinary context selected and choose the operator context explicitly when needed.
+Paste the enrollment code within ten minutes. Enroll each machine separately. Keep `~/.kube/syn/` on persistent storage accessible only to its owner. Syn writes the user credential atomically to a `user-*.json` file. On Linux and macOS, Syn creates the directory with mode `0700` and the file with mode `0600`. Concurrent processes share the cache. Syn refreshes it when five minutes remain and can use the old credential until expiry if refresh fails. Each operator invocation requires a new approval and leaves no credential on disk.
+
+Merge the following entries into your kubeconfig. Set `SYN_URL` to the exact server URL in both entries. Replace `my-cluster` with the existing cluster entry. Keep the ordinary context selected and choose the operator context explicitly when needed.
 
 ```yaml
 users:
@@ -92,6 +100,8 @@ users:
       apiVersion: client.authentication.k8s.io/v1
       command: syn
       args: [credential, user]
+      env:
+      - {name: SYN_URL, value: "https://syn.example.org"}
       interactiveMode: Never
 - name: syn-operator
   user:
@@ -99,6 +109,8 @@ users:
       apiVersion: client.authentication.k8s.io/v1
       command: syn
       args: [credential, operator]
+      env:
+      - {name: SYN_URL, value: "https://syn.example.org"}
       interactiveMode: Never
 contexts:
 - name: user

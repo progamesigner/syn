@@ -36,6 +36,7 @@ func TestCredentialPlugin(t *testing.T) {
 	}
 	write("lofn", []byte(`#!/bin/sh
 [ "$1" = token ] && [ "$2" = "$SYN_URL" ] || exit 1
+[ "$LOFN_MACHINE_FILE" = "${EXPECTED_MACHINE:-$HOME/.kube/syn/machine.json}" ] || exit 1
 echo call >> "$HOME/calls"
 echo fake-access
 `), 0700)
@@ -106,10 +107,16 @@ echo fake-access
 		json.NewEncoder(w).Encode(credential{"fake-" + role, time.Now().Add(20 * time.Minute)})
 	}))
 	defer server.Close()
-	ca := write("ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600)
-	runPlugin := func(role string) {
+	cache := filepath.Join(dir, ".kube", "syn")
+	if err := os.MkdirAll(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(".kube/syn/machine.json", nil, 0600)
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	write(".kube/syn/ca.crt", ca, 0600)
+	runPlugin := func(role string, env ...string) {
 		cmd := exec.CommandContext(t.Context(), bin, "credential", role)
-		cmd.Env = []string{"HOME=" + dir, "PATH=" + dir, "SYN_URL=" + server.URL, "SYN_CA_FILE=" + ca}
+		cmd.Env = append([]string{"HOME=" + dir, "PATH=" + dir, "SYN_URL=" + server.URL}, env...)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
@@ -132,12 +139,11 @@ echo fake-access
 	if users.Load() != 1 {
 		t.Fatalf("got %d user requests", users.Load())
 	}
-	cache := filepath.Join(dir, ".kube", "syn")
-	files, err := os.ReadDir(cache)
+	files, err := filepath.Glob(filepath.Join(cache, "user-*.json"))
 	if err != nil || len(files) != 1 {
-		t.Fatal("missing cache or leftover temporary file")
+		t.Fatal("expected one user cache file")
 	}
-	file := filepath.Join(cache, files[0].Name())
+	file := files[0]
 	for name, mode := range map[string]os.FileMode{cache: 0700, file: 0600} {
 		info, err := os.Stat(name)
 		if err != nil || info.Mode().Perm() != mode {
@@ -150,14 +156,16 @@ echo fake-access
 	}
 	runPlugin("user")
 	runPlugin("operator")
-	runPlugin("operator")
+	write(".kube/syn/ca.crt", nil, 0600)
+	machine := write("custom.json", nil, 0600)
+	runPlugin("operator", "SYN_CA_FILE="+write("ca.pem", ca, 0600), "LOFN_MACHINE_FILE="+machine, "EXPECTED_MACHINE="+machine)
 	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
 	if err != nil || strings.Count(string(calls), "call") != 4 || users.Load() != 2 || operators.Load() != 3 || polls.Load() != 4 {
 		t.Error("wrong refresh or retry count")
 	}
-	files, err = os.ReadDir(cache)
+	entries, err := os.ReadDir(cache)
 	data, readErr := os.ReadFile(file)
-	if err != nil || readErr != nil || len(files) != 1 || !bytes.Contains(data, []byte("fake-user")) || bytes.Contains(data, []byte("operator")) {
+	if err != nil || readErr != nil || len(entries) != 4 || !bytes.Contains(data, []byte("fake-user")) || bytes.Contains(data, []byte("operator")) {
 		t.Error("operator cache leak")
 	}
 }

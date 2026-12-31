@@ -46,6 +46,9 @@ jobs:
         target:
         - linux/amd64
         - linux/arm64
+        - darwin/arm64
+        - darwin/amd64
+        - windows/amd64
     env:
       CGO_ENABLED: 0
       TAG: ${{ github.ref_name }}
@@ -134,7 +137,7 @@ jobs:
         tar -czf "dist/syn_${GITHUB_REF_NAME}_licenses.tar.gz" licenses
         cd dist
         files=(syn_*)
-        test "${#files[@]}" -eq 3
+        test "${#files[@]}" -eq 6
         sha256sum "${files[@]}" > SHA256SUMS
     - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
       with:

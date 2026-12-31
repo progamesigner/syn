@@ -12,15 +12,19 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/google/uuid"
 )
 
 func execCredential(ctx context.Context, a api, role string, out, notice io.Writer) error {
 	var c credential
-	var err error
+	machine, err := workstationFile("LOFN_MACHINE_FILE", "machine.json")
+	if err != nil {
+		return err
+	}
+	a.machineFile = machine
 	if role == "user" {
 		c, err = cachedUser(ctx, a, notice)
 	} else {
@@ -49,8 +53,27 @@ func fetchCredential(ctx context.Context, a api, notice io.Writer, r request) (c
 	return c, nil
 }
 
-func lofnToken(ctx context.Context, url string, notice io.Writer) (string, error) {
-	cmd := exec.CommandContext(ctx, "lofn", "token", url)
+func workstationFile(env, name string) (string, error) {
+	if path := os.Getenv(env); path != "" {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(home, ".kube", "syn", name)
+	_, err = os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return path, err
+}
+
+func (a api) lofnToken(ctx context.Context, notice io.Writer) (string, error) {
+	cmd := exec.CommandContext(ctx, "lofn", "token", a.url)
+	if a.machineFile != "" {
+		cmd.Env = append(os.Environ(), "LOFN_MACHINE_FILE="+a.machineFile)
+	}
 	cmd.Stderr = notice
 	raw, err := cmd.Output()
 	if err != nil {
@@ -67,7 +90,7 @@ func lofnToken(ctx context.Context, url string, notice io.Writer) (string, error
 func fetch(ctx context.Context, a api, notice io.Writer, r request, result string, body, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, cardLifetime)
 	defer cancel()
-	token, err := lofnToken(ctx, a.url, notice)
+	token, err := a.lofnToken(ctx, notice)
 	if err != nil {
 		return err
 	}
@@ -139,15 +162,12 @@ func cachedUser(ctx context.Context, a api, notice io.Writer) (credential, error
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return c, err
 	}
-	lock, err := os.Open(dir)
-	if err != nil {
+	lock := flock.New(filepath.Join(dir, ".lock"))
+	if err = lock.Lock(); err != nil {
 		return c, err
 	}
-	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return c, err
-	}
-	key := sha256.Sum256([]byte(a.url + "\x00" + os.Getenv("LOFN_MACHINE_FILE")))
+	defer lock.Unlock()
+	key := sha256.Sum256([]byte(a.url + "\x00" + a.machineFile))
 	path := filepath.Join(dir, fmt.Sprintf("user-%x.json", key))
 	raw, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

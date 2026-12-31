@@ -17,6 +17,9 @@ jobs:
         target:
         - linux/amd64
         - linux/arm64
+        - darwin/arm64
+        - darwin/amd64
+        - windows/amd64
     env:
       CGO_ENABLED: 0
     steps:

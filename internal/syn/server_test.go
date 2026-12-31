@@ -39,7 +39,7 @@ func keyFile(t *testing.T, key string) string {
 
 func memoryAPI(t *testing.T, h http.Handler) api {
 	t.Helper()
-	return api{"https://api.test", keyFile(t, "test-key"), &http.Client{Transport: memory{h}}}
+	return api{url: "https://api.test", keyFile: keyFile(t, "test-key"), client: &http.Client{Transport: memory{h}}}
 }
 
 func settings(t *testing.T) config.Server {

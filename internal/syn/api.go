@@ -21,8 +21,8 @@ type statusError int
 func (s statusError) Error() string { return fmt.Sprintf("HTTP %d", int(s)) }
 
 type api struct {
-	url, keyFile string
-	client       *http.Client
+	url, keyFile, machineFile string
+	client                    *http.Client
 }
 
 func readKey(file string) (string, error) {
@@ -56,7 +56,7 @@ func newAPI(endpoint, keyFile, caFile string) (api, error) {
 		}
 		tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	}
-	return api{strings.TrimRight(endpoint, "/"), keyFile, &http.Client{
+	return api{url: strings.TrimRight(endpoint, "/"), keyFile: keyFile, client: &http.Client{
 		Transport: tr, Timeout: 155 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil

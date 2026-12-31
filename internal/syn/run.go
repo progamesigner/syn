@@ -47,6 +47,10 @@ func newWorkstation(name string) (workstation, error) {
 		return workstation{}, err
 	}
 	a, err := newAPI(c.URL, "", c.CAFile)
+	if err != nil {
+		return workstation{}, err
+	}
+	a.machineFile, err = workstationFile("LOFN_MACHINE_FILE", "machine.json")
 	return workstation{c, a}, err
 }
 
@@ -72,7 +76,7 @@ func seal(ctx context.Context, h sealed.Header, in io.Reader, out, notice io.Wri
 	if err != nil {
 		return err
 	}
-	token, err := lofnToken(ctx, w.api.url, notice)
+	token, err := w.api.lofnToken(ctx, notice)
 	if err != nil {
 		return err
 	}
@@ -90,7 +94,7 @@ func (w workstation) allow(ctx context.Context, name string, notice io.Writer) e
 }
 
 func (w workstation) disallow(ctx context.Context, name string, notice io.Writer) error {
-	token, err := lofnToken(ctx, w.api.url, notice)
+	token, err := w.api.lofnToken(ctx, notice)
 	if err != nil {
 		return err
 	}
@@ -115,7 +119,7 @@ func (w workstation) run(ctx context.Context, name string, args []string, in io.
 	cmd.Env = os.Environ()
 	// Catch signals before the secret reaches a file, so that the file is always removed.
 	signals := make(chan os.Signal, 8)
-	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2)
+	signal.Notify(signals, forwardedSignals...)
 	defer signal.Stop(signals)
 	switch file.As {
 	case "env":

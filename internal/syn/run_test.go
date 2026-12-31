@@ -95,7 +95,11 @@ func TestRunCommand(t *testing.T) {
 		}
 		return path
 	}
-	write("lofn", "#!/bin/sh\necho access-a\n", 0700)
+	write("lofn", "#!/bin/sh\n[ \"$LOFN_MACHINE_FILE\" = \"$HOME/.kube/syn/machine.json\" ] && echo access-a\n", 0700)
+	if err := os.MkdirAll(filepath.Join(dir, ".kube", "syn"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(".kube/syn/machine.json", "", 0600)
 	ca := write("ca.pem", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})), 0600)
 	file := write("syn.yaml", fmt.Sprintf("version: 1\nurl: %s\nca_file: %s\npublic_key: %s\nkid: test\ntenant: tenant\nfetch: [/bin/sh, -c, '/bin/cat \"$0/$1\"', %s]\n",
 		server.URL, ca, sealed.EncodePublicKey(f.a.key.PublicKey()), dir), 0600)
@@ -450,7 +454,11 @@ func TestSignalReachesProgram(t *testing.T) {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatal(err)
 		}
-		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		self, err := os.FindProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := self.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
 		}
 		if err := <-done; err != want {

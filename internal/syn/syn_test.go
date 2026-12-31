@@ -31,7 +31,7 @@ func TestShutdownDrainsRequests(t *testing.T) {
 	s.Config.RegisterOnShutdown(func() { close(draining) })
 	stopped := make(chan error, 1)
 	go func() { stopped <- serve(s.Config, func() error { return s.Config.Serve(s.Listener) }) }()
-	a := api{"http://" + s.Listener.Addr().String(), keyFile(t, "test-key"), http.DefaultClient}
+	a := api{url: "http://" + s.Listener.Addr().String(), keyFile: keyFile(t, "test-key"), client: http.DefaultClient}
 	var c credential
 	done := make(chan error, 1)
 	go func() {
@@ -42,7 +42,11 @@ func TestShutdownDrainsRequests(t *testing.T) {
 	case err := <-done:
 		t.Fatalf("request ended early: %v", err)
 	}
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := self.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	select {
