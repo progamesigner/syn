@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,7 +25,7 @@ const (
 	saDir = "/var/run/secrets/kubernetes.io/serviceaccount/"
 	usage = `usage:
   syn serve
-  syn credential user | operator
+  syn credential [TARGET/]user | [TARGET/]operator
   syn seal [--file VARIABLE | --stdin] NAME
   syn run NAME -- COMMAND [ARGUMENT...]
   syn allow NAME
@@ -41,7 +42,7 @@ func Run(version string, args []string, in io.Reader, out io.Writer) error {
 	case command == "serve" && len(args) == 1:
 		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 		return runServer(ctx)
-	case command == "credential" && len(args) == 2 && (args[1] == "user" || args[1] == "operator"):
+	case command == "credential" && len(args) == 2 && (strings.HasSuffix("/"+args[1], "/user") || strings.HasSuffix("/"+args[1], "/operator")):
 		ca, err := workstationFile("SYN_CA_FILE", "ca.crt")
 		if err != nil {
 			return err

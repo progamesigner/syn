@@ -18,17 +18,26 @@ import (
 	"github.com/google/uuid"
 )
 
-func execCredential(ctx context.Context, a api, role string, out, notice io.Writer) error {
+func execCredential(ctx context.Context, a api, name string, out, notice io.Writer) error {
+	i := strings.LastIndex(name, "/")
+	target, role := name[:max(i, 0)], name[i+1:]
 	var c credential
 	machine, err := workstationFile("LOFN_MACHINE_FILE", "machine.json")
 	if err != nil {
 		return err
 	}
+	if machine == "" {
+		config, err := os.UserConfigDir()
+		if err != nil {
+			return err
+		}
+		machine = filepath.Join(config, "lofn", "machine.json")
+	}
 	a.machineFile = machine
 	if role == "user" {
-		c, err = cachedUser(ctx, a, notice)
+		c, err = cachedUser(ctx, a, target, notice)
 	} else {
-		c, err = fetchCredential(ctx, a, notice, request{ID: uuid.New(), Item: role, Code: newCode()})
+		c, err = fetchCredential(ctx, a, notice, request{ID: uuid.New(), Item: role, Code: newCode(), Target: target})
 	}
 	if err != nil {
 		return err
@@ -152,7 +161,7 @@ func waitForRetry(ctx context.Context, err error) error {
 	}
 }
 
-func cachedUser(ctx context.Context, a api, notice io.Writer) (credential, error) {
+func cachedUser(ctx context.Context, a api, target string, notice io.Writer) (credential, error) {
 	var c credential
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -162,13 +171,18 @@ func cachedUser(ctx context.Context, a api, notice io.Writer) (credential, error
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return c, err
 	}
-	lock := flock.New(filepath.Join(dir, ".lock"))
+	// Enrolling writes this file once, with the machine's ID and tenant.
+	identity, err := os.ReadFile(a.machineFile)
+	if err != nil {
+		return c, err
+	}
+	key := sha256.Sum256([]byte(a.url + "\x00" + target + "\x00" + string(identity)))
+	path := filepath.Join(dir, fmt.Sprintf("user-%x.json", key))
+	lock := flock.New(path + ".lock")
 	if err = lock.Lock(); err != nil {
 		return c, err
 	}
 	defer lock.Unlock()
-	key := sha256.Sum256([]byte(a.url + "\x00" + a.machineFile))
-	path := filepath.Join(dir, fmt.Sprintf("user-%x.json", key))
 	raw, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return c, err
@@ -177,7 +191,7 @@ func cachedUser(ctx context.Context, a api, notice io.Writer) (credential, error
 	if cached && time.Until(c.Expiration) > 5*time.Minute {
 		return c, nil
 	}
-	fresh, err := fetchCredential(ctx, a, notice, request{ID: uuid.New(), Item: "user"})
+	fresh, err := fetchCredential(ctx, a, notice, request{ID: uuid.New(), Item: "user", Target: target})
 	if err != nil {
 		if cached && valid(c, time.Hour) {
 			return c, nil

@@ -3,8 +3,10 @@ package syn
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -177,6 +179,7 @@ func fakeLofn(t *testing.T, script string) {
 	}
 	t.Setenv("PATH", dir)
 	t.Setenv("HOME", dir)
+	t.Setenv("LOFN_MACHINE_FILE", filepath.Join(dir, "lofn"))
 }
 
 func TestUserUnreachable(t *testing.T) {
@@ -202,6 +205,59 @@ func TestUserUnreachable(t *testing.T) {
 			t.Errorf("cached=%v: %v, deadline=%v", cached, err, ctx.Err())
 		}
 		cancel()
+	}
+}
+
+func TestCachePerTargetAndMachine(t *testing.T) {
+	fakeLofn(t, "echo access-a")
+	file := keyFile(t, "machine a")
+	t.Setenv("LOFN_MACHINE_FILE", file)
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		target, named := body["target"]
+		// v0.4.0 refuses a request with an unknown field.
+		if !named {
+			target = "home"
+		}
+		json.NewEncoder(w).Encode(credential{fmt.Sprintf("%v-%d", target, calls), time.Now().Add(30 * time.Minute)})
+	}))
+	defer server.Close()
+	dir := filepath.Join(os.Getenv("HOME"), ".kube", "syn")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := json.Marshal(credential{"v0.4.0", time.Now().Add(30 * time.Minute)})
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("user-%x.json", sha256.Sum256([]byte(server.URL+"\x00"+file)))), old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ name, machine, want string }{
+		{"user", "machine a", "home-1"}, {"remote/user", "machine a", "remote-2"}, {"user", "machine a", "home-1"},
+		{"remote/user", "machine a", "remote-2"}, {"user", "machine b", "home-3"},
+	} {
+		if err := os.WriteFile(file, []byte(step.machine), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := execCredential(t.Context(), api{url: server.URL, client: server.Client()}, step.name, &out, io.Discard); err != nil || !strings.Contains(out.String(), `"`+step.want+`"`) {
+			t.Errorf("%s on %s: %s, want %s: %v", step.name, step.machine, out.String(), step.want, err)
+		}
+	}
+	os.Remove(file)
+	if execCredential(t.Context(), api{url: server.URL, client: server.Client()}, "user", io.Discard, io.Discard) == nil {
+		t.Error("used the cache without a machine file")
+	}
+	t.Setenv("LOFN_MACHINE_FILE", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	config, _ := os.UserConfigDir()
+	if err := errors.Join(os.MkdirAll(filepath.Join(config, "lofn"), 0700), os.WriteFile(filepath.Join(config, "lofn", "machine.json"), []byte("machine a"), 0600)); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := execCredential(t.Context(), api{url: server.URL, client: server.Client()}, "user", &out, io.Discard); err != nil || !strings.Contains(out.String(), `"home-1"`) {
+		t.Errorf("Lofn's default file: %s %v", out.String(), err)
 	}
 }
 

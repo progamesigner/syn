@@ -91,7 +91,7 @@ users:
       args: [credential, %s]
 `, server.URL, ca, bin, role))
 			cmd := exec.CommandContext(t.Context(), kubectl, "--kubeconfig", file, "get", "--raw", "/probe")
-			cmd.Env = []string{"HOME=" + dir, "PATH=" + dir, "SYN_URL=" + server.URL, "SYN_CA_FILE=" + ca}
+			cmd.Env = []string{"HOME=" + dir, "PATH=" + dir, "SYN_URL=" + server.URL, "SYN_CA_FILE=" + ca, "LOFN_MACHINE_FILE=" + filepath.Join(dir, "lofn")}
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			out, err := cmd.Output()
