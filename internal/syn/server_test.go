@@ -243,6 +243,12 @@ func TestFailureLogs(t *testing.T) {
 		t.Error("missing or unsafe introspection diagnostic")
 	}
 	logs.Reset()
+	f.fail.Store(true)
+	w = post(f.b, "access-a", "/v1/requests", request{ID: uuid.New(), Item: "user"})
+	if w.Code != 502 || !strings.Contains(logs.String(), "HTTP 500") || strings.Contains(logs.String(), "secret-credential") {
+		t.Error("missing or unsafe issuance diagnostic")
+	}
+	logs.Reset()
 	requestError(httptest.NewRecorder(), context.DeadlineExceeded)
 	if !strings.Contains(logs.String(), context.DeadlineExceeded.Error()) {
 		t.Error("missing database diagnostic")

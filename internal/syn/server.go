@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -271,8 +272,11 @@ func (b *broker) issue(ctx context.Context, w http.ResponseWriter, m machine, id
 	} else {
 		c, err = kubernetes{b.kubernetes, target.AccountNamespace}.issue(ctx, item, ttl)
 	}
-	if err != nil || !valid(c) || time.Until(c.Expiration) > ttl+5*time.Second {
-		slog.Error("credential issuance failed", "request", id, "role", item)
+	if err == nil && (!valid(c) || time.Until(c.Expiration) > ttl+5*time.Second) {
+		err = fmt.Errorf("empty token or unexpected expiration %s", c.Expiration.UTC())
+	}
+	if err != nil {
+		slog.Error("credential issuance failed", "request", id, "role", item, "error", err)
 		http.Error(w, "credential unavailable", 502)
 		return
 	}
