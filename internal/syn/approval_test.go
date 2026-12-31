@@ -2,6 +2,8 @@ package syn
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -132,6 +134,50 @@ func TestLockLoss(t *testing.T) {
 	eventually(t, func() bool { return len(f.telegram.edited()) == 2 })
 	if f.telegram.sent() != 2 || post(f.b, "access-a", path(a), nil).Code != 403 || post(f.b, "access-b", path(b), nil).Code != 200 {
 		t.Fatal("takeover failed")
+	}
+}
+
+func TestVanishedLeaderLosesLock(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	r := operator()
+	expect(t, f.a, "access-a", r, 200)
+	vanished, err := f.a.db.Conn(ctx) // it never checks its lock again
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vanished.Close()
+	if acquired, err := tryLead(ctx, vanished); err != nil || !acquired {
+		t.Fatal(acquired, err)
+	}
+	start(t, f.b)
+	eventually(t, func() bool { return f.telegram.sent() == 1 })
+	var press telegramUpdate
+	if err := json.Unmarshal(fmt.Appendf(nil, `{"callback_query":{"id":"q","from":{"id":%d},"message":{"chat":{"id":%d}},"data":"approve:%s"}}`, testUser, testChat, r.ID), &press); err != nil {
+		t.Fatal(err)
+	}
+	// Both replicas may handle the same press, but only the first decides.
+	var decided [2]time.Time
+	for i, b := range []*broker{f.a, f.b} {
+		if err := b.answer(ctx, press); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.a.db.QueryRow("SELECT decided_at FROM request WHERE id=$1 AND status='approved'", r.ID).Scan(&decided[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if decided[0] != decided[1] {
+		t.Fatal("one press decided twice")
+	}
+	// A quiet leader keeps the lock for longer than the session timeout.
+	time.Sleep(10 * time.Second)
+	standby, err := f.a.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer standby.Close()
+	if acquired, err := tryLead(ctx, standby); err != nil || acquired {
+		t.Fatal("a healthy leader lost the lock", err)
 	}
 }
 

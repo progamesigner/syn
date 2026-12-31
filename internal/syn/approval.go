@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ const (
 	cardLifetime = 2 * time.Minute
 	sendTimeout  = 10 * time.Second
 	closeTimeout = 5 * time.Second
+	lockTimeout  = 5 * time.Second // plus a second between checks, below the idle timeout in tryLead
 )
 
 var confirmationCode = regexp.MustCompile("^[A-Z2-7]{3}-[A-Z2-7]{3}$")
@@ -58,10 +60,7 @@ func (b *broker) lead(parent context.Context) error {
 	// Close alone would return the connection to the pool with the lock still held.
 	defer conn.Raw(func(any) error { return driver.ErrBadConn })
 	for {
-		var acquired bool
-		try, stop := context.WithTimeout(parent, sendTimeout)
-		err = conn.QueryRowContext(try, "SELECT pg_try_advisory_lock(-current_schema()::regnamespace::oid::bigint)").Scan(&acquired)
-		stop()
+		acquired, err := tryLead(parent, conn)
 		if err != nil {
 			return err
 		}
@@ -83,13 +82,20 @@ func (b *broker) lead(parent context.Context) error {
 			return ctx.Err()
 		case <-time.After(time.Second):
 		}
-		ping, stop := context.WithTimeout(ctx, time.Second)
+		ping, stop := context.WithTimeout(ctx, lockTimeout)
 		err = conn.PingContext(ping)
 		stop()
 		if err != nil {
 			return err
 		}
 	}
+}
+
+func tryLead(ctx context.Context, conn *sql.Conn) (acquired bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
+	defer cancel()
+	err = conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(-current_schema()::regnamespace::oid::bigint) FROM set_config('idle_session_timeout','8s',false)").Scan(&acquired)
+	return
 }
 
 func retry(ctx context.Context, err error) {

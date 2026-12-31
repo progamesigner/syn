@@ -50,7 +50,7 @@ Create the key pair outside the checkout. The `-priv.json` file holds the value 
 go run github.com/go-jose/go-jose/v4/jose-util@v4.1.9 generate-key --use sig --alg ES256
 ```
 
-Run multiple replicas with rolling updates. One replica holds a PostgreSQL session advisory lock on a dedicated connection while it sends cards, polls for answers and closes cards. Use a direct connection or session pooling. When the connection closes, another replica takes over. A crash before Syn saves a Telegram message ID can leave an extra card. Both buttons refer to the same request and only the first valid decision counts.
+Run multiple replicas with rolling updates. One replica holds a PostgreSQL session advisory lock on a dedicated connection while it sends cards, polls for answers and closes cards. Use a direct connection or session pooling. When the connection closes, another replica takes over. If a replica disappears without closing it, PostgreSQL ends that session after 8 seconds. A crash before Syn saves a Telegram message ID can leave an extra card. Both buttons refer to the same request and only the first valid decision counts.
 
 Keep node clocks synchronized. Set `terminationGracePeriodSeconds` to at least 170. On SIGTERM or SIGINT, Syn stops accepting connections and waits up to 160 seconds for requests to finish.
 
