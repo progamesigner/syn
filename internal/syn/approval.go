@@ -229,7 +229,7 @@ func (b *broker) updateCard(ctx context.Context, r model.Request) error {
 	outcome := map[string]string{"issued": "Approved", "approved": "Approved", "denied": "Denied", "expired": "Expired"}[r.Status]
 	edit, cancel := context.WithTimeout(ctx, closeTimeout)
 	defer cancel()
-	if err := channel.close(edit, c, *r.MessageID, outcome); err != nil && err != statusError(400) {
+	if err := channel.close(edit, c, *r.MessageID, outcome); err != nil && err != statusError(400) && err != statusError(403) {
 		return err
 	}
 	_, err := t.UPDATE().SET(t.CardClosed.SET(Bool(true))).WHERE(t.ID.EQ(UUID(r.ID)).AND(NOT(t.CardClosed))).ExecContext(ctx, b.db)
