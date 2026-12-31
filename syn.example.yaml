@@ -17,7 +17,7 @@ sealing:
   # Names the key pair in sealed files. The private key is 32 bytes as base64url without padding.
   kid: "2026"
   private_key: ${SYN_SEALING_KEY}
-# One target for now. Its tenant is the only one Syn accepts.
+# Without tenants there is one target, and its tenant is the only one Syn accepts.
 targets:
 - tenant: ten_example
   kind: kubernetes
@@ -27,3 +27,16 @@ targets:
   # Shown on the approval card. Defaults to default.
   namespace: default
   roles: [user, operator]
+# For more tenants or targets, move chat_id and user_id here and give every target a credential.
+# token_issuer: https://id.example.org
+# tenants:
+# - id: ten_example
+#   chat_id: ${TELEGRAM_CHAT_ID}
+#   user_id: ${TELEGRAM_USER_ID}
+#   # Private P-256 JWKs. The first one signs and all public keys are published.
+#   signing_keys: ["${SYN_SIGNING_KEY_EXAMPLE}"]
+# targets:
+# # Uses the service accounts in Syn's own cluster. Only one target can.
+# - {tenant: ten_example, kind: kubernetes, name: home, credential: service_account, roles: [user, operator]}
+# # Uses tokens that Syn signs.
+# - {tenant: ten_example, kind: kubernetes, name: remote, credential: signed, roles: [user, operator]}

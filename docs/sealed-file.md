@@ -20,7 +20,7 @@ The header is a JSON object. Reject fields that are not listed here.
 | `as` | How the program receives the content: `env`, `file` or `stdin` |
 | `variable` | Only for `file`: the environment variable that holds the file's path. Matches `[A-Za-z_][A-Za-z0-9_]*` |
 
-The content is at most 64 KiB. For `env` it is UTF-8 text with one `NAME=value` per line. Names follow the same rule as `variable`. Everything after the first `=` is the value, without quoting. Empty lines are ignored.
+The content is at most 64 KiB. For `env` it is UTF-8 text with one `NAME=value` per line, ending in LF or CRLF. Names follow the same rule as `variable`. Everything after the first `=` is the value, without quoting. Empty lines are ignored.
 
 ## Encryption
 
