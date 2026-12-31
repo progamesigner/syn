@@ -40,7 +40,7 @@ Create an empty PostgreSQL 18 database for Syn and give its role permission to c
 /dbmate --url "$SYN_DATABASE_URL" --migrations-dir /migrations --no-dump-schema --migration-lock migrate
 ```
 
-Syn retains request history indefinitely. The database stores machine details, sealed file and program names, approval decisions and timestamps. It never stores secrets or keys. Keep access tokens and credentials out of proxy logs as well.
+Syn retains request history indefinitely. The database stores machine details, sealed file and program names, a hash of each registered file's header and sealed key, approval decisions and timestamps. It never stores secrets or keys. Keep access tokens and credentials out of proxy logs as well.
 
 Register the Syn HTTPS URL as a service with scope `syn` in Lofn. Register the public key that matches Syn's private JWK. Allow Syn to reach Lofn, PostgreSQL, Telegram and the Kubernetes API.
 
@@ -130,7 +130,7 @@ fetch: [my-storage, get]
 
 Get the public key from whoever runs Syn, not from the storage service.
 
-Seal a secret from standard input and store the output wherever `fetch` can find it. Sealing works offline.
+Seal a secret from standard input and store the output wherever `fetch` can find it. `syn seal` encrypts it on the workstation and registers the file with Syn, so it needs a connection. It sends only the header and the sealed key. Syn opens only files registered this way, so a file that someone swaps in the storage service does not open.
 
 | Command | What the program receives |
 | --- | --- |

@@ -50,12 +50,12 @@ func newWorkstation(name string) (workstation, error) {
 	return workstation{c, a}, err
 }
 
-func seal(h sealed.Header, in io.Reader, out io.Writer) error {
-	c, err := loadWorkstation()
+func seal(ctx context.Context, h sealed.Header, in io.Reader, out, notice io.Writer) error {
+	w, err := newWorkstation(h.Name)
 	if err != nil {
 		return err
 	}
-	to, err := sealed.ParsePublicKey(c.PublicKey)
+	to, err := sealed.ParsePublicKey(w.PublicKey)
 	if err != nil {
 		return err
 	}
@@ -63,10 +63,22 @@ func seal(h sealed.Header, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	h.KID, h.Tenant = c.KID, c.Tenant
+	h.KID, h.Tenant = w.KID, w.Tenant
 	text, err := sealed.Seal(to, h, content)
 	if err != nil {
 		return err
+	}
+	file, err := sealed.Parse(text)
+	if err != nil {
+		return err
+	}
+	token, err := lofnToken(ctx, w.api.url, notice)
+	if err != nil {
+		return err
+	}
+	var done struct{ Status string }
+	if err = w.api.bearer(ctx, token, http.MethodPost, "/v1/files", unlock{Header: file.RawHeader, Key: file.Key}, &done); err != nil {
+		return fmt.Errorf("register %s: %w", h.Name, err)
 	}
 	_, err = fmt.Fprintln(out, text)
 	return err

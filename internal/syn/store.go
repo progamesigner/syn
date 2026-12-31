@@ -12,6 +12,7 @@ import (
 
 	"github.com/progamesigner/syn/internal/db/syn/public/model"
 	"github.com/progamesigner/syn/internal/db/syn/public/table"
+	"github.com/progamesigner/syn/internal/sealed"
 )
 
 // The connection's search_path picks the schema, not the one Jet generated from.
@@ -44,6 +45,7 @@ type unlock struct {
 }
 
 var errConflict = errors.New("request content changed")
+var errUnregistered = errors.New("this file was not sealed through Syn")
 var errLimited = errors.New("request pending or cooling down")
 
 // NOW() would be the start of the transaction, before any wait for the machine's lock.
@@ -171,6 +173,24 @@ func overdue() BoolExpression {
 	t := table.Request
 	return t.Status.EQ(String("pending")).AND(t.ExpiresAt.LT_EQ(now)).
 		OR(t.Status.EQ(String("approved")).AND(t.DecidedAt.ADD(INTERVAL(1, MINUTE)).LT_EQ(now)))
+}
+
+func registerFile(ctx context.Context, db *sql.DB, m machine, name string, digest [32]byte) error {
+	f := table.SealedFile
+	_, err := f.INSERT(f.Tenant, f.Digest, f.Name, f.MachineID).VALUES(m.Tenant, digest[:], name, m.Sub).
+		ON_CONFLICT().DO_NOTHING().ExecContext(ctx, db)
+	return err
+}
+
+func checkRegistered(ctx context.Context, db *sql.DB, m machine, u unlock) error {
+	f := table.SealedFile
+	digest := sealed.Digest(u.Header, u.Key)
+	var found model.SealedFile
+	err := SELECT(f.Digest).FROM(f).WHERE(f.Tenant.EQ(String(m.Tenant)).AND(f.Digest.EQ(Bytea(digest[:])))).QueryContext(ctx, db, &found)
+	if errors.Is(err, qrm.ErrNoRows) {
+		return errUnregistered
+	}
+	return err
 }
 
 func activeAllowance(m machine, name string) BoolExpression {

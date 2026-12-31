@@ -12,4 +12,5 @@ package table
 func UseSchema(schema string) {
 	Allowance = Allowance.FromSchema(schema)
 	Request = Request.FromSchema(schema)
+	SealedFile = SealedFile.FromSchema(schema)
 }

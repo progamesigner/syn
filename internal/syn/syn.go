@@ -47,11 +47,11 @@ func Run(version string, args []string, in io.Reader, out io.Writer) error {
 		}
 		return execCredential(ctx, client, args[1], out, os.Stderr)
 	case command == "seal" && len(args) == 2:
-		return seal(sealed.Header{As: "env", Name: args[1]}, in, out)
+		return seal(ctx, sealed.Header{As: "env", Name: args[1]}, in, out, os.Stderr)
 	case command == "seal" && len(args) == 3 && args[1] == "--stdin":
-		return seal(sealed.Header{As: "stdin", Name: args[2]}, in, out)
+		return seal(ctx, sealed.Header{As: "stdin", Name: args[2]}, in, out, os.Stderr)
 	case command == "seal" && len(args) == 4 && args[1] == "--file":
-		return seal(sealed.Header{As: "file", Variable: args[2], Name: args[3]}, in, out)
+		return seal(ctx, sealed.Header{As: "file", Variable: args[2], Name: args[3]}, in, out, os.Stderr)
 	case command == "run" && len(args) > 3 && args[2] == "--":
 		w, err := newWorkstation(args[1])
 		if err != nil {
@@ -132,6 +132,7 @@ func newBroker(c config.Server, k api) (*broker, error) {
 	b.routes = http.NewServeMux()
 	b.routes.HandleFunc("POST /v1/requests", b.authenticated(b.request))
 	b.routes.HandleFunc("POST /v1/requests/{id}/{result}", b.authenticated(b.collect))
+	b.routes.HandleFunc("POST /v1/files", b.authenticated(b.register))
 	b.routes.HandleFunc("DELETE /v1/allowances/{name}", b.authenticated(b.disallow))
 	return b, nil
 }

@@ -80,6 +80,9 @@ func fetch(ctx context.Context, a api, notice io.Writer, r request, result strin
 		if err == nil {
 			break
 		}
+		if err == statusError(422) {
+			return errUnregistered
+		}
 		if err == statusError(429) {
 			return fmt.Errorf("%s request refused. Deny any pending card you did not start", r.Item)
 		}
@@ -100,6 +103,8 @@ func fetch(ctx context.Context, a api, notice io.Writer, r request, result strin
 		switch err {
 		case statusError(403):
 			return fmt.Errorf("%s request denied", r.Item)
+		case statusError(422):
+			return errUnregistered
 		case statusError(410):
 			return fmt.Errorf("%s request expired", r.Item)
 		case statusError(409):

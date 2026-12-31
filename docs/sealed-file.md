@@ -1,6 +1,6 @@
 # Sealed file format
 
-A sealed file holds a secret that only Syn can unlock. Anyone with Syn's public key can make one offline. It is one line of ASCII text:
+A sealed file holds a secret that only Syn can unlock. It is one line of ASCII text:
 
 ```text
 syn1.<header>.<key>.<data>
@@ -32,7 +32,18 @@ Both steps below authenticate the ASCII bytes `syn1.<header>`, using the encoded
 
 Public and private keys are 32 raw X25519 bytes, written as base64url without padding.
 
-The format does not identify who sealed a file. Whoever can replace a stored file can also replace its content with their own.
+## Registration
+
+The format does not show who sealed a file, and anyone with the public key can make one. Syn therefore opens only registered files. After sealing, send `header` and `key` to Syn with the machine's Lofn token for Syn's URL, and keep the file only if Syn answers 200:
+
+```text
+POST /v1/files
+Authorization: Bearer <token>
+
+{"header": "<header>", "key": "<key>"}
+```
+
+Syn stores the SHA-256 of `syn1.<header>.<key>` for the tenant. Registering the same file again is fine. Never send `data`.
 
 ## Test vector
 

@@ -8,6 +8,7 @@ import (
 	"crypto/ecdh"
 	"crypto/hpke"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -147,6 +148,9 @@ func newAEAD(key []byte) (cipher.AEAD, error) {
 
 // HeaderInfo binds a key to the header it was sealed with.
 func HeaderInfo(header string) []byte { return []byte(prefix + header) }
+
+// Digest identifies a sealed file by the parts that Syn sees.
+func Digest(header, key string) [32]byte { return sha256.Sum256([]byte(prefix + header + "." + key)) }
 
 // RequestInfo binds a key to the request that unlocked it.
 func RequestInfo(id string) []byte { return []byte(prefix + "request." + id) }

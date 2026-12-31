@@ -38,6 +38,9 @@ func sealFor(t *testing.T, b *broker, h sealed.Header, content string) sealed.Fi
 	if err != nil {
 		t.Fatal(err)
 	}
+	if w := post(b, "access-a", "/v1/files", unlock{Header: f.RawHeader, Key: f.Key}); w.Code != 200 {
+		t.Fatalf("register: HTTP %d", w.Code)
+	}
 	return f
 }
 
@@ -61,11 +64,12 @@ func status(b *broker, id uuid.UUID) (s string) {
 
 func dump(t *testing.T, b *broker) string {
 	t.Helper()
-	var requests, allowances string
-	if err := b.db.QueryRow("SELECT (SELECT json_agg(request)::text FROM request), COALESCE((SELECT json_agg(allowance)::text FROM allowance), '')").Scan(&requests, &allowances); err != nil {
+	var requests, allowances, files string
+	if err := b.db.QueryRow(`SELECT (SELECT json_agg(request)::text FROM request), COALESCE((SELECT json_agg(allowance)::text FROM allowance), ''),
+ COALESCE((SELECT json_agg(sealed_file)::text FROM sealed_file), '')`).Scan(&requests, &allowances, &files); err != nil {
 		t.Fatal(err)
 	}
-	return requests + allowances
+	return requests + allowances + files
 }
 
 // TestRunCommand uses the compiled binary, a local file as storage and fake Lofn and Telegram endpoints.
@@ -232,6 +236,92 @@ func TestForgedHeader(t *testing.T) {
 	}
 }
 
+func TestUnregisteredFile(t *testing.T) {
+	fakeLofn(t, "echo access-a")
+	f := setup(t)
+	w, _ := testWorkstation(t, f, "github", sealed.Header{As: "stdin"}, testSecret)
+	allowGithub(t, f.a)
+	// Storage replaces the file with one made from the public key alone.
+	text, err := sealed.Seal(f.a.key.PublicKey(), sealed.Header{KID: f.a.kid, Tenant: "tenant", Name: "github", As: "env"}, []byte("LD_PRELOAD=/tmp/x\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(w.Fetch[3], "github"), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := sealed.Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sealed.Digest(file.RawHeader, file.Key)
+	if _, err = f.a.db.Exec("INSERT INTO sealed_file(tenant,digest,name,machine_id) VALUES ('other',$1,'github','ins_x')", digest[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.run(t.Context(), "github", []string{"/bin/cat"}, nil, io.Discard, io.Discard); err != errUnregistered {
+		t.Fatalf("with an allowance: %v", err)
+	}
+	r, u := unlockRequest(t, file)
+	expect(t, f.a, "access-b", r, 422)
+	if err = f.a.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var requests int
+	if err = f.a.db.QueryRow("SELECT count(*) FROM request WHERE item='unlock'").Scan(&requests); err != nil || requests != 0 || f.telegram.sent() != 0 {
+		t.Fatalf("%d requests, %d cards: %v", requests, f.telegram.sent(), err)
+	}
+	// Registering twice is fine, and then the same request works.
+	for range 2 {
+		if w := post(f.b, "access-a", "/v1/files", unlock{Header: file.RawHeader, Key: file.Key}); w.Code != 200 {
+			t.Fatalf("register: HTTP %d", w.Code)
+		}
+	}
+	expect(t, f.a, "access-a", r, 200)
+	if _, err = f.a.db.Exec("DELETE FROM sealed_file WHERE tenant='tenant'"); err != nil {
+		t.Fatal(err)
+	}
+	if w := post(f.a, "access-a", keyPath(r), u); w.Code != 422 || status(f.a, r.ID) != "approved" {
+		t.Fatalf("collected an unregistered file: HTTP %d, %s", w.Code, status(f.a, r.ID))
+	}
+}
+
+func TestRegisterChecksTheKey(t *testing.T) {
+	f := setup(t)
+	other, err := sealed.NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, h := range map[string]sealed.Header{
+		"tenant": {KID: f.a.kid, Tenant: "other"}, "kid": {KID: "next", Tenant: "tenant"}, "key": {KID: f.a.kid, Tenant: "tenant"},
+	} {
+		h.Name, h.As = "github", "stdin"
+		to := f.a.key.PublicKey()
+		if name == "key" {
+			to = other.PublicKey()
+		}
+		text, err := sealed.Seal(to, h, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := sealed.Parse(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := post(f.a, "access-a", "/v1/files", unlock{Header: file.RawHeader, Key: file.Key}); w.Code != 400 {
+			t.Errorf("wrong %s: HTTP %d", name, w.Code)
+		}
+	}
+}
+
+// allowGithub gives machine ins_a an allowance without a card.
+func allowGithub(t *testing.T, b *broker) {
+	t.Helper()
+	if _, err := b.db.Exec(`WITH r AS (INSERT INTO request(id,tenant,machine_id,machine_name,item,name,code,status,expires_at,decided_at,decided_by,issued_at)
+ VALUES (gen_random_uuid(),'tenant','ins_a','desk','allow','github','ABC-234','issued',now()+interval '1 minute',statement_timestamp(),1,statement_timestamp()) RETURNING id)
+ INSERT INTO allowance(request_id,tenant,machine_id,name) SELECT id,'tenant','ins_a','github' FROM r`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // replicas sends requests to whichever broker is live.
 type replicas struct{ live atomic.Pointer[broker] }
 
@@ -245,6 +335,13 @@ func testWorkstation(t *testing.T, f *fixture, name string, h sealed.Header, con
 	text, err := sealed.Seal(f.a.key.PublicKey(), h, []byte(content))
 	if err != nil {
 		t.Fatal(err)
+	}
+	file, err := sealed.Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := post(f.a, "access-a", "/v1/files", unlock{Header: file.RawHeader, Key: file.Key}); w.Code != 200 {
+		t.Fatalf("register: HTTP %d", w.Code)
 	}
 	if err = os.WriteFile(filepath.Join(dir, name), []byte(text+"\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -330,9 +427,7 @@ func TestReplicaStopsDuringApproval(t *testing.T) {
 func TestSignalReachesProgram(t *testing.T) {
 	fakeLofn(t, "echo access-a")
 	f := setup(t)
-	f.a.db.Exec(`WITH r AS (INSERT INTO request(id,tenant,machine_id,machine_name,item,name,code,status,expires_at,decided_at,decided_by,issued_at)
- VALUES (gen_random_uuid(),'tenant','ins_a','desk','allow','github','ABC-234','issued',now()+interval '1 minute',statement_timestamp(),1,statement_timestamp()) RETURNING id)
- INSERT INTO allowance(request_id,tenant,machine_id,name) SELECT id,'tenant','ins_a','github' FROM r`)
+	allowGithub(t, f.a)
 	w, _ := testWorkstation(t, f, "github", sealed.Header{As: "file", Variable: "SECRET"}, testSecret)
 	for script, want := range map[string]ExitCode{
 		`trap 'exit 9' TERM; echo "$SECRET"; while :; do /bin/sleep 0.1; done`: 9,

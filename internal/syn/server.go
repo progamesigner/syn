@@ -68,6 +68,12 @@ func (b *broker) request(ctx context.Context, w http.ResponseWriter, r *http.Req
 		http.Error(w, "invalid request", 400)
 		return
 	}
+	if req.Item == "unlock" {
+		if err := checkRegistered(ctx, b.db, m, req.unlock); err != nil {
+			requestError(w, err)
+			return
+		}
+	}
 	state, fresh, err := create(ctx, b.db, m, req)
 	if err != nil {
 		requestError(w, err)
@@ -91,8 +97,9 @@ func (b *broker) accept(m machine, r *request) bool {
 	case "allow":
 		return sealed.ValidName(r.Name) && r.Program == "" && r.unlock == unlock{}
 	case "unlock":
-		h, _, _, err := b.open(m, r.unlock)
-		if err != nil || r.Name != "" || r.Program == "" || len(r.Program) > 255 || strings.ContainsFunc(r.Program, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		h, _, err := b.open(m, r.unlock)
+		_, keyErr := sealed.ParsePublicKey(r.PublicKey)
+		if err != nil || keyErr != nil || r.Name != "" || r.Program == "" || len(r.Program) > 255 || strings.ContainsFunc(r.Program, func(c rune) bool { return !unicode.IsPrint(c) }) {
 			return false
 		}
 		r.Name = h.Name
@@ -101,20 +108,36 @@ func (b *broker) accept(m machine, r *request) bool {
 	return false
 }
 
-func (b *broker) open(m machine, u unlock) (sealed.Header, []byte, hpke.PublicKey, error) {
+func (b *broker) open(m machine, u unlock) (sealed.Header, []byte, error) {
 	h, err := sealed.ParseHeader(u.Header)
 	if err != nil {
-		return h, nil, nil, err
+		return h, nil, err
 	}
 	if h.KID != b.kid || h.Tenant != m.Tenant {
-		return h, nil, nil, errors.New("sealed for another key or tenant")
-	}
-	to, err := sealed.ParsePublicKey(u.PublicKey)
-	if err != nil {
-		return h, nil, nil, err
+		return h, nil, errors.New("sealed for another key or tenant")
 	}
 	key, err := sealed.UnwrapKey(b.key, sealed.HeaderInfo(u.Header), u.Key)
-	return h, key, to, err
+	return h, key, err
+}
+
+// register records a file that syn seal made, so that Syn opens no other.
+func (b *broker) register(ctx context.Context, w http.ResponseWriter, r *http.Request, m machine) {
+	var u unlock
+	if !decode(w, r, &u) {
+		http.Error(w, "invalid request", 400)
+		return
+	}
+	h, _, err := b.open(m, u)
+	if err != nil || u.PublicKey != "" {
+		http.Error(w, "invalid request", 400)
+		return
+	}
+	if err = registerFile(ctx, b.db, m, h.Name, sealed.Digest(u.Header, u.Key)); err != nil {
+		requestError(w, err)
+		return
+	}
+	slog.Info("sealed file registered", "machine", m.Sub, "name", h.Name)
+	reply(w, map[string]string{"status": "registered"})
 }
 
 func (b *broker) collect(ctx context.Context, w http.ResponseWriter, r *http.Request, m machine) {
@@ -135,12 +158,17 @@ func (b *broker) collect(ctx context.Context, w http.ResponseWriter, r *http.Req
 			http.Error(w, "invalid request", 400)
 			return
 		}
-		h, key, to, openErr := b.open(m, u)
-		if openErr == nil {
+		h, key, openErr := b.open(m, u)
+		to, keyErr := sealed.ParsePublicKey(u.PublicKey)
+		if openErr = errors.Join(openErr, keyErr); openErr == nil {
 			wrapped, openErr = sealed.WrapKey(to, sealed.RequestInfo(id.String()), key)
 		}
 		if openErr != nil {
 			http.Error(w, "invalid request", 400)
+			return
+		}
+		if err = checkRegistered(ctx, b.db, m, u); err != nil {
+			requestError(w, err)
 			return
 		}
 		name = h.Name
@@ -192,6 +220,8 @@ func requestError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, qrm.ErrNoRows):
 		http.Error(w, "not found", 404)
+	case errors.Is(err, errUnregistered):
+		http.Error(w, err.Error(), 422)
 	case errors.Is(err, errLimited):
 		http.Error(w, err.Error(), 429)
 	case errors.Is(err, errConflict):
