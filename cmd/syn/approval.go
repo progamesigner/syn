@@ -3,103 +3,196 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"regexp"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
-	cardLifetime = 120 * time.Second
-	cardCooldown = 10 * time.Second
+	cardLifetime = 2 * time.Minute
 	sendTimeout  = 10 * time.Second
 	closeTimeout = 5 * time.Second
 )
 
-var errDenied = errors.New("approval denied")
-var errBusy = errors.New("another approval is pending or cooling down")
-
-func newID() string {
-	var b [16]byte
-	rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
 var confirmationCode = regexp.MustCompile("^[A-Z2-7]{3}-[A-Z2-7]{3}$")
 
-// newCode returns 30 random bits as two groups that are easy to compare by eye.
 func newCode() string {
 	s := rand.Text()
 	return s[:3] + "-" + s[3:6]
 }
 
-// card is one approval request. Its ID is random and never reused.
 type card struct{ id, prompt string }
 
-type notifier interface {
-	notify(context.Context, card) (message int64, err error)
-	close(ctx context.Context, c card, message int64, outcome string) error
-}
-
-// verifier waits for the answer to a card until the context ends.
-type verifier interface {
-	verify(ctx context.Context, c card, message int64) (approved bool, err error)
-}
-
-// approvals owns the card lifecycle, so a card is worthless once authorize returns.
-type approvals struct {
-	notifier           notifier
-	verifier           verifier
-	cluster, namespace string
-	lease              lease
-}
-
-func (a *approvals) authorize(parent context.Context, id, code string, ttl time.Duration) error {
-	held, err := a.lease.acquire(parent, id)
-	if err != nil {
-		return err
-	}
-	var sent time.Time
-	defer func() {
-		if err := a.lease.release(parent, held, sent); err != nil {
-			log.Printf("request=%s lease_release=failed error=%q", id, err)
+func (b *broker) runTelegram(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := b.lead(ctx)
+		if ctx.Err() != nil {
+			return
 		}
-	}()
-	if parent.Err() != nil {
-		return errDenied
+		log.Printf("Telegram session ended: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pollRetry):
+		}
 	}
-	ctx, cancel := context.WithTimeout(parent, cardLifetime)
-	defer cancel()
-	c := card{id, fmt.Sprintf("Code %s. Approve only if your terminal shows this code. Grant Sleipnir operator access to Kubernetes %s in namespace %s for %d minutes? Request %s",
-		code, a.cluster, a.namespace, int(ttl.Minutes()), id)}
-	// A disconnect must not abort the send, or the message ID is lost.
-	sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(parent), sendTimeout)
-	defer cancelSend()
-	message, err := a.notifier.notify(sendCtx, c)
-	sent = time.Now()
+}
+
+func (b *broker) lead(parent context.Context) error {
+	conn, err := pgx.ConnectConfig(parent, b.db.Config().ConnConfig)
 	if err != nil {
 		return err
 	}
-	approved, err := a.verifier.verify(ctx, c, message)
-	outcome := "Denied"
-	switch {
-	case parent.Err() != nil:
-		outcome, err = "Cancelled", errDenied
-	case err != nil:
-		outcome = "Unavailable"
-	case ctx.Err() != nil:
-		outcome, err = "Expired", errDenied
-	case approved:
-		outcome = "Approved"
-	default:
-		err = errDenied
+	defer conn.Close(context.Background())
+	if _, err = conn.Exec(parent, "SELECT pg_advisory_lock(-current_schema()::regnamespace::oid::bigint)"); err != nil {
+		return err
 	}
-	closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(parent), closeTimeout)
-	defer cancelClose()
-	if closeErr := a.notifier.close(closeCtx, c, message, outcome); closeErr != nil {
-		log.Printf("request=%s approval_close=failed error=%q", id, closeErr)
+	ctx, cancel := context.WithCancel(parent)
+	var workers sync.WaitGroup
+	workers.Go(func() { b.pollAnswers(ctx) })
+	workers.Go(func() { b.cards(ctx) })
+	defer workers.Wait()
+	defer cancel()
+	// Read the lock socket even while Telegram is holding a long poll.
+	for {
+		wait, stop := context.WithTimeout(ctx, time.Second)
+		_, err = conn.WaitForNotification(wait)
+		stop()
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		ping, stop := context.WithTimeout(ctx, time.Second)
+		err = conn.Ping(ping)
+		stop()
+		if err != nil {
+			return err
+		}
 	}
+}
+
+func retry(ctx context.Context, err error) {
+	delay := pollRetry
+	if err != nil && ctx.Err() == nil {
+		log.Printf("Telegram: %v", err)
+		var limited rateLimit
+		if errors.As(err, &limited) {
+			delay = max(delay, time.Duration(limited)*time.Second)
+		}
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	}
+}
+
+func (b *broker) pollAnswers(ctx context.Context) {
+	var offset int64
+	for ctx.Err() == nil {
+		updates, err := b.channel.poll(ctx, offset)
+		if err == nil && len(updates) == 0 {
+			offset = 0
+		}
+		for _, u := range updates {
+			if err = b.answer(ctx, u); err != nil {
+				break
+			}
+			offset = u.ID + 1
+		}
+		if err != nil {
+			retry(ctx, err)
+		}
+	}
+}
+
+func (b *broker) answer(ctx context.Context, u telegramUpdate) error {
+	p := u.Press
+	if p == nil || p.Message == nil || p.From.ID != b.channel.user || p.Message.Chat.ID != b.channel.chat {
+		return nil
+	}
+	action, raw, _ := strings.Cut(p.Data, ":")
+	id, err := uuid.Parse(raw)
+	if err != nil || (action != "approve" && action != "deny") {
+		return nil
+	}
+	state := "denied"
+	if action == "approve" {
+		state = "approved"
+	}
+	_, err = b.db.Exec(ctx, `UPDATE request SET status=$1, decided_at=statement_timestamp(), decided_by=$2
+   WHERE id=$3 AND tenant=$4 AND status='pending' AND expires_at>statement_timestamp()`, state, p.From.ID, id, b.auth.tenant)
+	if err == nil {
+		b.channel.acknowledge(ctx, p.ID)
+	}
+	return err
+}
+
+type pendingCard struct {
+	ID                          uuid.UUID
+	Name, Machine, Code, Status string
+	Message                     int64
+}
+
+func (b *broker) cards(ctx context.Context) {
+	for ctx.Err() == nil {
+		retry(ctx, b.refresh(ctx))
+	}
+}
+
+func (b *broker) refresh(ctx context.Context) error {
+	if _, err := b.db.Exec(ctx, `UPDATE request SET status='expired'
+   WHERE (status='pending' AND expires_at<=statement_timestamp())
+      OR (status='approved' AND decided_at+interval '1 minute'<=statement_timestamp())`); err != nil {
+		return err
+	}
+	rows, err := b.db.Query(ctx, `SELECT id,machine_name,machine_id,code,status,COALESCE(message_id,0)
+   FROM request WHERE tenant=$1 AND ((status='pending' AND message_id IS NULL)
+      OR (status<>'pending' AND message_id IS NOT NULL AND NOT card_closed))
+   ORDER BY created_at`, b.auth.tenant)
+	if err != nil {
+		return err
+	}
+	cards, err := pgx.CollectRows(rows, pgx.RowToStructByPos[pendingCard])
+	if err != nil {
+		return err
+	}
+	var last error
+	for _, r := range cards {
+		if err = b.updateCard(ctx, r); err != nil {
+			var limited rateLimit
+			if ctx.Err() != nil || errors.As(err, &limited) {
+				return err
+			}
+			last = err
+		}
+	}
+	return last
+}
+
+func (b *broker) updateCard(ctx context.Context, r pendingCard) error {
+	c := card{r.ID.String(), fmt.Sprintf("Code %s. Approve only if your terminal shows this code. Grant machine %q (%s) operator access to Kubernetes %s in namespace %s for 30 minutes? Request %s", r.Code, r.Name, r.Machine, b.cluster, b.namespace, r.ID)}
+	if r.Message == 0 {
+		send, cancel := context.WithTimeout(ctx, sendTimeout)
+		defer cancel()
+		message, err := b.channel.notify(send, c)
+		if err != nil {
+			return err
+		}
+		_, err = b.db.Exec(ctx, "UPDATE request SET message_id=$1 WHERE id=$2 AND message_id IS NULL", message, r.ID)
+		return err
+	}
+	outcome := map[string]string{"issued": "Approved", "approved": "Approved", "denied": "Denied", "expired": "Expired"}[r.Status]
+	edit, cancel := context.WithTimeout(ctx, closeTimeout)
+	defer cancel()
+	if err := b.channel.close(edit, c, r.Message, outcome); err != nil && err != statusError(400) {
+		return err
+	}
+	_, err := b.db.Exec(ctx, "UPDATE request SET card_closed=true WHERE id=$1 AND NOT card_closed", r.ID)
 	return err
 }

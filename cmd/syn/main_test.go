@@ -17,13 +17,14 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-func TestShutdownDuringApproval(t *testing.T) {
-	b, f, _ := testBroker(t)
+func TestShutdownDrainsRequests(t *testing.T) {
 	pending := make(chan struct{})
-	f.reply = func(chat, message int64) any {
+	release := make(chan struct{})
+	b := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(pending)
-		return map[string]any{"message_id": message, "chat": map[string]any{"id": chat}}
-	}
+		<-release
+		w.Write([]byte(`{"token":"short-lived"}`))
+	})
 	s := httptest.NewUnstartedServer(b)
 	defer s.Config.Close()
 	draining := make(chan struct{})
@@ -34,7 +35,7 @@ func TestShutdownDuringApproval(t *testing.T) {
 	var c credential
 	done := make(chan error, 1)
 	go func() {
-		done <- a.call(t.Context(), "POST", "/v1/credentials", map[string]string{"role": "operator", "code": "ABC-234"}, &c)
+		done <- a.call(t.Context(), "POST", "/v1/requests", nil, &c)
 	}()
 	select {
 	case <-pending:
@@ -54,7 +55,7 @@ func TestShutdownDuringApproval(t *testing.T) {
 		t.Fatalf("server stopped early: %v", err)
 	default:
 	}
-	f.approve(0)
+	close(release)
 	if err := <-done; err != nil || c.Token != "short-lived" {
 		t.Fatalf("credential: %v", err)
 	}

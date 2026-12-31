@@ -52,14 +52,16 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	podNamespace, err := readKey(saDir + "namespace")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	handler, err := newBroker(ctx, env, k)
 	if err != nil {
 		return err
 	}
-	handler, err := newBroker(env, k, podNamespace)
-	if err != nil {
-		return err
-	}
+	defer handler.db.Close()
+	done := make(chan struct{})
+	go func() { defer close(done); handler.runTelegram(ctx) }()
+	defer func() { cancel(); <-done }()
 	server := http.Server{Addr: ":8443", Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: time.Minute,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	return serve(&server, func() error { return server.ListenAndServeTLS(env("SYN_TLS_CERT_FILE"), env("SYN_TLS_KEY_FILE")) })
@@ -80,8 +82,8 @@ func serve(server *http.Server, listen func() error) error {
 	}
 }
 
-func newBroker(env func(string) string, k api, podNamespace string) (*broker, error) {
-	for _, k := range []string{"SYN_CLUSTER", "SYN_CLIENT_KEY_FILE", "TELEGRAM_TOKEN_FILE", "TELEGRAM_CHAT_ID", "TELEGRAM_USER_ID"} {
+func newBroker(ctx context.Context, env func(string) string, k api) (*broker, error) {
+	for _, k := range []string{"SYN_CLUSTER", "SYN_DATABASE_URL", "SYN_ISSUER", "SYN_URL", "SYN_TENANT", "SYN_PRIVATE_KEY", "TELEGRAM_TOKEN_FILE", "TELEGRAM_CHAT_ID", "TELEGRAM_USER_ID"} {
 		if env(k) == "" {
 			return nil, fmt.Errorf("missing %s", k)
 		}
@@ -94,39 +96,54 @@ func newBroker(env func(string) string, k api, podNamespace string) (*broker, er
 	if err != nil {
 		return nil, err
 	}
-	key, err := readKey(env("SYN_CLIENT_KEY_FILE"))
+	auth, err := newLofn(env)
 	if err != nil {
 		return nil, err
 	}
-	if len(key) < 32 {
-		return nil, errors.New("client key must be at least 32 bytes")
+	var key string
+	if env("SYN_CLIENT_KEY_FILE") != "" {
+		key, err = readKey(env("SYN_CLIENT_KEY_FILE"))
+		if err != nil {
+			return nil, err
+		}
+		if len(key) < 32 {
+			return nil, errors.New("client key must be at least 32 bytes")
+		}
 	}
+	channel, err := newTelegram(env)
+	if err != nil {
+		return nil, err
+	}
+	db, err := openStore(ctx, env("SYN_DATABASE_URL"))
+	if err != nil {
+		return nil, err
+	}
+	return &broker{clientKey: key, issuer: kubernetes{k, accounts}, auth: auth, db: db, channel: channel, cluster: env("SYN_CLUSTER"), namespace: target}, nil
+}
+
+func newTelegram(env func(string) string) (telegram, error) {
 	token, err := readKey(env("TELEGRAM_TOKEN_FILE"))
 	if err != nil {
-		return nil, err
+		return telegram{}, err
 	}
 	if !telegramToken.MatchString(token) {
-		return nil, errors.New("invalid Telegram token")
+		return telegram{}, errors.New("invalid Telegram token")
 	}
 	chat, err := strconv.ParseInt(env("TELEGRAM_CHAT_ID"), 10, 64)
 	if err != nil || chat == 0 {
-		return nil, errors.New("invalid TELEGRAM_CHAT_ID")
+		return telegram{}, errors.New("invalid TELEGRAM_CHAT_ID")
 	}
 	user, err := strconv.ParseInt(env("TELEGRAM_USER_ID"), 10, 64)
 	if err != nil || user <= 0 {
-		return nil, errors.New("invalid TELEGRAM_USER_ID")
+		return telegram{}, errors.New("invalid TELEGRAM_USER_ID")
 	}
 	t, err := newAPI(telegramURL, "", "")
 	if err != nil {
-		return nil, err
+		return telegram{}, err
 	}
 	// Find a dead connection within sendTimeout, so that the next card or poll uses a new one.
 	t.client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 3 * time.Second}
-	channel := telegram{url: t.url, token: token, chat: chat, user: user, client: t.client}
-	return &broker{clientKey: key, issuer: kubernetes{k, accounts}, approval: &approvals{
-		lease:    lease{k, "/apis/coordination.k8s.io/v1/namespaces/" + podNamespace + "/leases/" + cmp.Or(env("SYN_LEASE_NAME"), "syn-approval")},
-		notifier: channel, verifier: channel, cluster: env("SYN_CLUSTER"), namespace: target,
-	}}, nil
+	return telegram{url: t.url, token: token, chat: chat, user: user, client: t.client}, nil
 }
 
 var namespaceName = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")

@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -149,54 +148,6 @@ func (t telegram) close(ctx context.Context, c card, message int64, outcome stri
 	return t.call(ctx, "editMessageText", map[string]any{
 		"chat_id": t.chat, "message_id": message, "text": c.prompt + "\n\n" + outcome,
 	}, &edited)
-}
-
-func (t telegram) verify(ctx context.Context, c card, message int64) (bool, error) {
-	// Update IDs restart at random after an idle week, so the offset lasts for one card only.
-	var offset int64
-	var failed error // the last completed poll's failure
-	for {
-		began := time.Now()
-		updates, err := t.poll(ctx, offset)
-		if ctx.Err() != nil {
-			// A poll that was still waiting for a press had recovered.
-			if time.Since(began) > pollRetry {
-				failed = nil
-			}
-			return false, failed
-		}
-		failed = err
-		if err != nil {
-			var status statusError
-			if errors.As(err, &status) && status >= 400 && status < 500 && status != 409 {
-				return false, err
-			}
-			wait := pollRetry
-			var limited rateLimit
-			if errors.As(err, &limited) {
-				wait = max(wait, time.Duration(limited)*time.Second)
-			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
-			}
-			continue
-		}
-		for _, u := range updates {
-			offset = u.ID + 1
-			p := u.Press
-			if p == nil || p.Message == nil || p.From.ID != t.user || p.Message.Chat.ID != t.chat || p.Message.ID != message {
-				continue
-			}
-			action, id, _ := strings.Cut(p.Data, ":")
-			if id != c.id || (action != "approve" && action != "deny") {
-				continue
-			}
-			// The answer already counts, so it must not wait for this.
-			go t.acknowledge(context.WithoutCancel(ctx), p.ID)
-			return action == "approve", nil
-		}
-	}
 }
 
 func (t telegram) poll(ctx context.Context, offset int64) (updates []telegramUpdate, err error) {

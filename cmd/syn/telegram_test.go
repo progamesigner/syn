@@ -19,9 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
@@ -225,166 +223,6 @@ func (f *fakeTelegram) channel() telegram {
 	return telegram{url: "https://telegram.test", token: testToken, chat: testChat, user: testUser, client: &http.Client{Transport: memory{f}}}
 }
 
-func TestPressesThatDoNotCount(t *testing.T) {
-	for name, change := range map[string]func(*pressed){
-		"other user":     func(p *pressed) { p.from = testUser + 1 },
-		"other chat":     func(p *pressed) { p.chat = testUser },
-		"other message":  func(p *pressed) { p.message++ },
-		"other card":     func(p *pressed) { p.data = "approve:" + newID() },
-		"no card":        func(p *pressed) { p.data = "approve" },
-		"unknown action": func(p *pressed) { p.data = strings.Replace(p.data, "approve", "allow", 1) },
-		"empty":          func(p *pressed) { p.data = "" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				b, f, issued := testBroker(t)
-				_, done := start(t, b)
-				c := f.card(0)
-				p := pressed{testUser, testChat, c.message, c.approve}
-				change(&p)
-				f.press(p)
-				synctest.Wait()
-				if len(done) != 0 || issued.Load() != 0 || len(f.edited()) != 0 {
-					t.Fatal("press ended the approval")
-				}
-				f.approve(0)
-				if got := <-done; got != 200 || issued.Load() != 1 {
-					t.Fatalf("status %d issued %d", got, issued.Load())
-				}
-			})
-		})
-	}
-}
-
-func TestUpdatesWithoutAMessage(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b, f, issued := testBroker(t)
-		_, done := start(t, b)
-		f.queue(map[string]any{"message": map[string]any{"text": "approve"}})
-		f.queue(map[string]any{"callback_query": map[string]any{
-			"id": "query", "from": map[string]any{"id": testUser}, "data": f.card(0).approve, "inline_message_id": "1"}})
-		synctest.Wait()
-		if len(done) != 0 || issued.Load() != 0 {
-			t.Fatal("update ended the approval")
-		}
-		f.deny(0)
-		if got := <-done; got != 403 {
-			t.Fatalf("status %d", got)
-		}
-	})
-}
-
-func TestPollRecovers(t *testing.T) {
-	for _, status := range []int{409, 429, 500, 502} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				b, f, _ := testBroker(t)
-				f.status["getUpdates"] = status
-				_, done := start(t, b)
-				time.Sleep(5 * time.Second)
-				f.set(func() { f.status["getUpdates"] = 0 })
-				f.approve(0)
-				if got := <-done; got != 200 {
-					t.Fatalf("status %d", got)
-				}
-			})
-		})
-	}
-}
-
-func TestPollFails(t *testing.T) {
-	for status, want := range map[int]time.Duration{401: 0, 404: 0, 500: cardLifetime} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				b, f, issued := testBroker(t)
-				f.status["getUpdates"] = status
-				began := time.Now()
-				if got := send(t.Context(), b, operatorBody); got != 502 || issued.Load() != 0 {
-					t.Fatalf("status %d issued %d", got, issued.Load())
-				}
-				if took := time.Since(began); took != want {
-					t.Fatalf("took %v", took)
-				}
-				if e := f.edited(); len(e) != 1 || !strings.HasSuffix(e[0], "Unavailable") {
-					t.Fatalf("edits %q", e)
-				}
-			})
-		})
-	}
-}
-
-func TestPollRecoversThenExpires(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b, f, _ := testBroker(t)
-		_, done := start(t, b)
-		time.Sleep(99 * time.Second)
-		f.set(func() { f.status["getUpdates"] = 500 })
-		time.Sleep(1500 * time.Millisecond)
-		f.set(func() { f.status["getUpdates"] = 0 })
-		if got := <-done; got != 403 {
-			t.Fatalf("status %d", got)
-		}
-		if e := f.edited(); len(e) != 1 || !strings.HasSuffix(e[0], "Expired") {
-			t.Fatalf("edits %q", e)
-		}
-	})
-}
-
-func TestPollWaitsAsLongAsTold(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b, f, _ := testBroker(t)
-		f.status["getUpdates"], f.retry = 429, 60
-		var calls atomic.Int32
-		ch := f.channel()
-		ch.client = &http.Client{Transport: memory{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/getUpdates") {
-				calls.Add(1)
-			}
-			f.ServeHTTP(w, r)
-		})}}
-		b.approval.verifier = ch
-		_, done := start(t, b)
-		f.approve(0)
-		time.Sleep(59 * time.Second)
-		f.set(func() { f.status["getUpdates"] = 0 })
-		synctest.Wait()
-		if calls.Load() != 1 || len(done) != 0 {
-			t.Fatalf("%d polls before the wait ended", calls.Load())
-		}
-		if got := <-done; got != 200 || calls.Load() != 2 {
-			t.Fatalf("status %d after %d polls", got, calls.Load())
-		}
-	})
-}
-
-func TestLargeBacklog(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b, f, _ := testBroker(t)
-		text := strings.Repeat("x", 300_000)
-		for range 20 {
-			f.queue(map[string]any{"message": map[string]any{"text": text}})
-		}
-		_, done := start(t, b)
-		f.approve(0)
-		if got := <-done; got != 200 {
-			t.Fatalf("status %d", got)
-		}
-	})
-}
-
-func TestStalledPollIsRetried(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b, f, _ := testBroker(t)
-		f.hang["getUpdates"] = true
-		_, done := start(t, b)
-		f.set(func() { f.hang["getUpdates"] = false })
-		f.approve(0)
-		if got := <-done; got != 200 {
-			t.Fatalf("status %d", got)
-		}
-	})
-}
-
 func TestTokenStaysSecret(t *testing.T) {
 	const secret = "synthetic-token"
 	refused := func(status int) *http.Client {
@@ -421,7 +259,7 @@ func TestTokenStaysSecret(t *testing.T) {
 			defer cancel()
 			ch := telegram{url: broken.URL, token: testToken, chat: testChat, user: testUser, client: client}
 			_, sendErr := ch.notify(ctx, card{id: "id", prompt: "prompt"})
-			_, pollErr := ch.verify(ctx, card{id: "id"}, 1)
+			_, pollErr := ch.poll(ctx, 0)
 			editErr := ch.close(ctx, card{id: "id"}, 1, "Denied")
 			for _, err := range []error{sendErr, pollErr, editErr} {
 				if err == nil {
@@ -449,14 +287,12 @@ func TestCertificateErrorsAreLogged(t *testing.T) {
 		"has expired":                 {RootCAs: roots, Time: func() time.Time { return time.Now().AddDate(200, 0, 0) }},
 	} {
 		t.Run(want, func(t *testing.T) {
-			b, f, issued := testBroker(t)
+			f := newFakeTelegram(t)
 			ch := f.channel()
 			ch.url, ch.client = s.URL, &http.Client{Transport: &http.Transport{TLSClientConfig: config}}
-			b.approval.notifier = ch
+			b := broker{channel: ch}
 			out := captureLog(t)
-			if got := send(t.Context(), b, operatorBody); got != 502 || issued.Load() != 0 {
-				t.Fatalf("status %d issued %d", got, issued.Load())
-			}
+			retry(t.Context(), b.updateCard(t.Context(), pendingCard{}))
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("no reason in %q", out)
 			}
